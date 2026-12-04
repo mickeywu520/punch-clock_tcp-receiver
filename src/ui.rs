@@ -202,6 +202,8 @@ pub enum Message {
     EditAddr(String),
     AccessModeSelected(String),
     AddPerson,
+    /// 新增前讀回卡鐘人員以檢查重複：`(既有人員, 待寫入資料)`。
+    AddPersonPrecheck(Result<(Vec<punch_writer::ReadUser>, punch_writer::PersonEntry), String>),
     AddPersonDone(Result<Vec<punch_writer::WriteOutcome>, String>),
     ImportCsv,
     ImportFileChosen(Option<PathBuf>),
@@ -268,6 +270,8 @@ struct App {
     people_log: Vec<String>,
     people_busy: bool,
     pending_export: Vec<punch_writer::ReadUser>,
+    /// 同名提醒後等待二次確認：記住上次提示的卡號 UID HEX。
+    pending_confirm: Option<String>,
 
     // 工作匣／單一視窗
     tray: Option<tray::TrayHandle>,
@@ -324,6 +328,26 @@ fn default_font() -> Font {
     }
 }
 
+/// 卡號重複（UID 不分大小寫）。
+fn card_dup<'a>(
+    users: &'a [punch_writer::ReadUser],
+    uid_hex: &str,
+) -> Option<&'a punch_writer::ReadUser> {
+    users
+        .iter()
+        .find(|u| u.uid_hex.eq_ignore_ascii_case(uid_hex))
+}
+
+/// 姓名重複（去頭尾空白；無姓名者不比對）。
+fn name_dup<'a>(
+    users: &'a [punch_writer::ReadUser],
+    name: &str,
+) -> Option<&'a punch_writer::ReadUser> {
+    users
+        .iter()
+        .find(|u| u.name.as_deref().map(str::trim) == Some(name))
+}
+
 impl App {
     fn new(flags: Flags) -> Self {
         let local_ips = local_ipv4(&flags.initial.punch_clock_ip);
@@ -368,6 +392,7 @@ impl App {
             people_log: Vec::new(),
             people_busy: false,
             pending_export: Vec::new(),
+            pending_confirm: None,
             tray: None,
             window_id: None,
             force_quit: false,
@@ -568,14 +593,17 @@ impl App {
             // -- 人員管理 --
             Message::EditCard(s) => {
                 self.edit_card = s;
+                self.pending_confirm = None;
                 Task::none()
             }
             Message::EditName(s) => {
                 self.edit_name = s;
+                self.pending_confirm = None;
                 Task::none()
             }
             Message::EditAddr(s) => {
                 self.edit_addr = s;
+                self.pending_confirm = None;
                 Task::none()
             }
             Message::AccessModeSelected(label) => {
@@ -612,17 +640,76 @@ impl App {
                     mode: self.access_mode,
                 };
                 self.people_busy = true;
-                self.status_line = format!("正在經由同步引擎新增人員到 {ip}:{port} …");
+                self.status_line =
+                    format!("正在讀取 {ip}:{port} 的既有人員，確認是否重複 …");
                 let sync_tx = self.clock_sync_tx.clone();
                 Task::perform(
                     async move {
-                        Self::write_via_worker(&sync_tx, &ip, port, vec![entry]).await
+                        let users = Self::read_via_worker(&sync_tx, &ip, port).await?;
+                        Ok((users, entry))
                     },
+                    Message::AddPersonPrecheck,
+                )
+            }
+            Message::AddPersonPrecheck(res) => {
+                let (users, entry) = match res {
+                    Ok(v) => v,
+                    Err(msg) => {
+                        self.people_busy = false;
+                        self.status_line = format!("新增前讀取失敗：{msg}");
+                        return Task::none();
+                    }
+                };
+                let uid_hex = match punch_writer::card_spec_to_uid_bytes(&entry.card_spec) {
+                    Ok(u) => u.iter().map(|b| format!("{b:02X}")).collect::<String>(),
+                    Err(msg) => {
+                        self.people_busy = false;
+                        self.status_line = format!("錯誤：{msg}");
+                        return Task::none();
+                    }
+                };
+                // 卡片 UID 是唯一鍵：重複一律阻擋（卡號重用需先刪除舊人員）。
+                if let Some(u) = card_dup(&users, &uid_hex) {
+                    self.people_busy = false;
+                    self.status_line = format!(
+                        "已阻擋：卡號已存在於位址 {}（{}）。請先刪除舊人員，或改用其他卡號。",
+                        u.addr,
+                        u.name.as_deref().unwrap_or("無姓名")
+                    );
+                    return Task::none();
+                }
+                // 同名可能是不同人，提醒後再按一次「新增」才寫入。
+                if let Some(n) = entry
+                    .name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|n| !n.is_empty())
+                {
+                    if let Some(u) = name_dup(&users, n) {
+                        if self.pending_confirm.as_deref() != Some(uid_hex.as_str()) {
+                            self.pending_confirm = Some(uid_hex);
+                            self.people_busy = false;
+                            self.status_line = format!(
+                                "提醒：姓名「{n}」已存在於位址 {}。確定要新增同名人員嗎？再按一次「新增」確認。",
+                                u.addr
+                            );
+                            return Task::none();
+                        }
+                    }
+                }
+                self.pending_confirm = None;
+                self.status_line = "確認無重複，正在新增人員 …".to_string();
+                let sync_tx = self.clock_sync_tx.clone();
+                let ip = self.edit_punch_clock_ip.trim().to_string();
+                let port = self.edit_port.trim().parse().unwrap_or(1621);
+                Task::perform(
+                    async move { Self::write_via_worker(&sync_tx, &ip, port, vec![entry]).await },
                     Message::AddPersonDone,
                 )
             }
             Message::AddPersonDone(res) => {
                 self.people_busy = false;
+                self.pending_confirm = None;
                 self.apply_write_results(res);
                 Task::none()
             }
@@ -881,6 +968,7 @@ async fn read_via_worker(
             ip: ip.to_string(),
             port,
             start: 1,
+            // shortcut: 只掃 1..=2048；容量更大的機型需調高，否則偵測不到後段卡號。
             end: 0x800,
             reply,
         })
@@ -1268,6 +1356,45 @@ mod event_format_tests {
             format_event(None, "2026-11-08 08:01:23", "00000000FD6374F6", "M11", "192.168.1.127"),
             "2026-11-08 08:01:23  00000000FD6374F6  M11  來自 192.168.1.127"
         );
+    }
+}
+
+#[cfg(test)]
+mod duplicate_check_tests {
+    use super::{card_dup, name_dup};
+    use crate::punch_writer::{AccessMode, ReadUser};
+
+    fn user(addr: u16, uid: &str, name: Option<&str>) -> ReadUser {
+        ReadUser {
+            addr,
+            uid_hex: uid.to_string(),
+            site: 0,
+            card: 0,
+            mode: AccessMode::Card,
+            zone: 0,
+            group1: 0xFF,
+            group2: 0xFF,
+            expire: None,
+            level: 0,
+            name: name.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn card_match_is_case_insensitive() {
+        let users = vec![user(7, "00000000FD6374F6", Some("王小明"))];
+        assert_eq!(
+            card_dup(&users, "00000000fd6374f6").map(|u| u.addr),
+            Some(7)
+        );
+        assert!(card_dup(&users, "0000000000000001").is_none());
+    }
+
+    #[test]
+    fn name_match_trims_and_ignores_missing() {
+        let users = vec![user(7, "AA", Some(" 王小明 ")), user(8, "BB", None)];
+        assert_eq!(name_dup(&users, "王小明").map(|u| u.addr), Some(7));
+        assert!(name_dup(&users, "陳大文").is_none());
     }
 }
 
