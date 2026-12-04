@@ -35,6 +35,9 @@ pub const CMD_WRITE_ALIAS: u8 = 0x2E; // 寫入姓名
 pub const CMD_READ_ALIAS: u8 = 0x2E; // 回讀姓名（同一指令，靠封包長度區分讀/寫）
 pub const CMD_READ_USER: u8 = 0x87; // 回讀人員
 pub const CMD_READ_RTC: u8 = 0x24; // 讀取時間＋韌體版本（連線暖身用）
+pub const CMD_ERASE_USER: u8 = 0x85; // 刪除人員（位址區間）
+pub const CMD_FACE: u8 = 0x8F; // 人臉模板
+pub const FACE_DELETE: u8 = 0x32; // 刪除已註冊人臉
 
 /// 是否為寫入指令的「終結」回應碼（ACK/NACK/認證/協定錯誤）。
 pub fn is_terminal(cmd: u8) -> bool {
@@ -102,6 +105,8 @@ pub struct PersonEntry {
     /// 指定人員位址；`None` = 自動掃描下一個空位
     pub addr: Option<u16>,
     pub mode: AccessMode,
+    /// 更新既有人員時保留的 87H 原記錄（PIN/到期日/群組等）；新增為 `None`。
+    pub preserve: Option<[u8; 24]>,
 }
 
 /// 單筆寫入結果
@@ -129,6 +134,8 @@ pub struct ReadUser {
     pub level: u8,
     /// 姓名（2EH 回讀；87H 不含姓名）。無姓名或讀取失敗為 `None`。
     pub name: Option<String>,
+    /// 87H 原始 24-byte 記錄；更新時原樣保留 PIN/到期日/群組等欄位。
+    pub raw: [u8; 24],
 }
 
 // ---------------------------------------------------------------------------
@@ -293,6 +300,22 @@ pub fn build_user_record(addr: u16, uid: &[u8; 8], mode: u8) -> Vec<u8> {
     rec.push(0x00); //                                    Level(1)
     rec.push(0x00); //                                    Option(1)
     rec.extend_from_slice(&[0x00, 0x00, 0x00]); //       保留(3)
+    rec
+}
+
+/// 以 87H 原記錄為底，只換卡號與通行模式；其餘欄位（PIN/到期日/群組/等級）原樣保留。
+pub fn build_user_record_preserving(
+    addr: u16,
+    uid: &[u8; 8],
+    mode: u8,
+    raw: &[u8; 24],
+) -> Vec<u8> {
+    let mut rec = Vec::with_capacity(26);
+    rec.extend_from_slice(&addr.to_be_bytes());
+    rec.extend_from_slice(uid);
+    rec.extend_from_slice(&raw[8..12]); // PIN
+    rec.push(mode);
+    rec.extend_from_slice(&raw[13..24]); // Zone/G1/G2/到期日/Level/Option/保留
     rec
 }
 
@@ -565,6 +588,7 @@ fn parse_read_user(addr: u16, rec: &[u8]) -> ReadUser {
         expire,
         level: rec[19] >> 6,
         name: None,
+        raw: rec.try_into().unwrap_or([0u8; 24]),
     }
 }
 
@@ -789,8 +813,11 @@ pub async fn add_people(
             },
         };
 
-        // 84H 寫入單筆
-        let record = build_user_record(addr, &uid, ent.mode.mode_byte());
+        // 84H 寫入單筆；更新時沿用 87H 原記錄，只換卡號與模式。
+        let record = match &ent.preserve {
+            Some(raw) => build_user_record_preserving(addr, &uid, ent.mode.mode_byte(), raw),
+            None => build_user_record(addr, &uid, ent.mode.mode_byte()),
+        };
         info!(addr, uid = %uid_hex, "write: 84H 寫入人員");
         let mut payload = Vec::with_capacity(27);
         payload.push(1); // records count (1 byte BE)
@@ -878,6 +905,89 @@ pub async fn add_people(
     Ok(results)
 }
 
+/// 85H 刪除資料欄：Start(2, big-endian) + End(2, big-endian)。
+pub fn build_erase_user_data(addr: u16) -> Vec<u8> {
+    let mut data = Vec::with_capacity(4);
+    data.extend_from_slice(&addr.to_be_bytes());
+    data.extend_from_slice(&addr.to_be_bytes());
+    data
+}
+
+/// 8FH 0x32 刪除人臉資料欄：Sub Code(1) + Start(4, big-endian) + End(4, big-endian)。
+pub fn build_face_delete_data(addr: u16) -> Vec<u8> {
+    let a = u32::from(addr).to_be_bytes();
+    let mut data = Vec::with_capacity(9);
+    data.push(FACE_DELETE);
+    data.extend_from_slice(&a);
+    data.extend_from_slice(&a);
+    data
+}
+
+/// 刪除單一人員：85H 清人員資料，再以 8FH 0x32 清人臉。
+/// 人臉未註冊時可能回 NACK；人員已刪除即視為成功，只回報人臉結果。
+pub async fn delete_user(ip: &str, port: u16, did: u8, addr: u16) -> Result<String, String> {
+    if addr == 0 {
+        return Err("人員位址不可為 0".to_string());
+    }
+    let mut conn = Conn::open(ip, port).await?;
+    warm_up(&mut conn, did, OP_TIMEOUT).await?;
+
+    let pkt = build_short(did, CMD_ERASE_USER, &build_erase_user_data(addr));
+    info!(addr, "delete: 85H 刪除人員");
+    match conn.request(&pkt, OP_TIMEOUT).await {
+        Ok(r) if r.cmd == ECHO_ACK => {}
+        Ok(r) => {
+            return Err(format!(
+                "卡鐘拒絕刪除：{} (0x{:02X})",
+                echo_name(r.cmd),
+                r.cmd
+            ))
+        }
+        Err(msg) => return Err(msg),
+    }
+
+    let fpkt = build_short(did, CMD_FACE, &build_face_delete_data(addr));
+    match conn.request(&fpkt, OP_TIMEOUT).await {
+        Ok(r) if r.cmd == ECHO_ACK => Ok(format!("人員與人臉已刪除（位址 {addr}）")),
+        Ok(r) => Ok(format!(
+            "人員已刪除；人臉未清除：{} (0x{:02X})",
+            echo_name(r.cmd),
+            r.cmd
+        )),
+        Err(e) => Ok(format!("人員已刪除；人臉清除失敗：{e}")),
+    }
+}
+
+/// 以卡片 UID 去重：先剔除卡鐘已存在的卡號，再去除同批次重複。
+/// 回傳（可寫入清單, 略過說明）。
+pub fn filter_new_entries(
+    entries: Vec<PersonEntry>,
+    existing: &[ReadUser],
+) -> (Vec<PersonEntry>, Vec<String>) {
+    let mut seen: Vec<String> = existing
+        .iter()
+        .map(|u| u.uid_hex.to_ascii_uppercase())
+        .collect();
+    let mut kept = Vec::new();
+    let mut skipped = Vec::new();
+    for ent in entries {
+        let uid = match card_spec_to_uid_bytes(&ent.card_spec) {
+            Ok(u) => u.iter().map(|b| format!("{b:02X}")).collect::<String>(),
+            Err(e) => {
+                skipped.push(format!("{}：{e}", ent.card_spec));
+                continue;
+            }
+        };
+        if seen.contains(&uid) {
+            skipped.push(format!("{}（卡號重複）", ent.card_spec));
+            continue;
+        }
+        seen.push(uid);
+        kept.push(ent);
+    }
+    (kept, skipped)
+}
+
 /// Echo code 人類可讀名稱。
 pub fn echo_name(cmd: u8) -> &'static str {
     match cmd {
@@ -928,6 +1038,7 @@ pub fn parse_csv(bytes: &[u8]) -> Result<Vec<PersonEntry>, String> {
             },
             addr: None,
             mode: AccessMode::Card,
+            preserve: None,
         });
     }
     if entries.is_empty() {
@@ -1232,5 +1343,75 @@ mod tests {
         u.name = Some("李雅英".to_string());
         let csv = users_csv(&[u]);
         assert!(csv.contains("2,\"李雅英\",\"64867:29942\",\"00000000FD6374F6\",\"卡片驗證\",\"2079-12-31\",0,255,255,0"));
+    }
+
+    #[test]
+    fn erase_and_face_delete_payloads() {
+        // README 實機向量：85H 位址 1000 → 03 E8 03 E8
+        assert_eq!(build_erase_user_data(1000), vec![0x03, 0xE8, 0x03, 0xE8]);
+        // PDF 範例：人臉位址 888 (0x378) → sub 32 + 00000378 + 00000378
+        assert_eq!(
+            build_face_delete_data(888),
+            vec![0x32, 0x00, 0x00, 0x03, 0x78, 0x00, 0x00, 0x03, 0x78]
+        );
+    }
+
+    #[test]
+    fn preserving_record_keeps_expiry_and_patches_uid_mode() {
+        let raw = [
+            0x00, 0x00, 0x00, 0x00, 0xFD, 0x63, 0x74, 0xF6, // UID
+            0x00, 0x00, 0x00, 0x00, // PIN
+            0x58, // Mode
+            0x07, // Zone
+            0x11, 0x22, // G1/G2
+            0x4F, 0x0C, 0x1F, // 到期日 2079-12-31
+            0x40, 0x00, 0x00, 0x00, 0x00, // Level/Option/保留
+        ];
+        let uid = [0, 0, 0, 0, 0, 0, 0, 1];
+        let rec = build_user_record_preserving(5, &uid, 0x98, &raw);
+        assert_eq!(&rec[0..2], &[0x00, 0x05]);
+        assert_eq!(&rec[2..10], &uid);
+        assert_eq!(rec[14], 0x98); // 模式已換
+        assert_eq!(rec[15], 0x07); // Zone 保留
+        assert_eq!(&rec[18..21], &[0x4F, 0x0C, 0x1F]); // 到期日保留
+        assert_eq!(rec[21], 0x40); // Level/Option 保留
+    }
+
+    #[test]
+    fn filter_new_entries_dedupes_existing_and_file() {
+        let existing = vec![parse_read_user(
+            7,
+            &[
+                0x00, 0x00, 0x00, 0x00, 0xFD, 0x63, 0x74, 0xF6, //
+                0x00, 0x00, 0x00, 0x00, 0x40, 0x00, 0xFF, 0xFF, //
+                0x4F, 0x0C, 0x1F, 0x00, 0x00, 0x00, 0x00, 0x00, //
+            ],
+        )];
+        let entries = vec![
+            PersonEntry {
+                card_spec: "64867:29942".to_string(), // 卡鐘已有
+                name: None,
+                addr: None,
+                mode: AccessMode::Card,
+                preserve: None,
+            },
+            PersonEntry {
+                card_spec: "0000000000000001".to_string(),
+                name: None,
+                addr: None,
+                mode: AccessMode::Card,
+                preserve: None,
+            },
+            PersonEntry {
+                card_spec: "0:1".to_string(), // 同批次重複
+                name: None,
+                addr: None,
+                mode: AccessMode::Card,
+                preserve: None,
+            },
+        ];
+        let (kept, skipped) = filter_new_entries(entries, &existing);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(skipped.len(), 2);
     }
 }

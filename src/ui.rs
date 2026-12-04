@@ -202,12 +202,28 @@ pub enum Message {
     EditAddr(String),
     AccessModeSelected(String),
     AddPerson,
-    /// 新增前讀回卡鐘人員以檢查重複：`(既有人員, 待寫入資料)`。
-    AddPersonPrecheck(Result<(Vec<punch_writer::ReadUser>, punch_writer::PersonEntry), String>),
+    /// 新增前讀回卡鐘人員以檢查重複：`(既有人員, 待寫入資料, 是否為更新)`。
+    AddPersonPrecheck(
+        Result<(Vec<punch_writer::ReadUser>, punch_writer::PersonEntry, bool), String>,
+    ),
     AddPersonDone(Result<Vec<punch_writer::WriteOutcome>, String>),
+    /// 更新目前載入的人員。
+    UpdatePerson,
+    /// 刪除目前載入的人員（需按兩次確認）。
+    DeletePerson,
+    /// 直接刪除清單中的某一列（需按兩次確認）。
+    DeleteRow(u16),
+    DeleteDone(u16, Result<String, String>),
+    /// 重新整理已註冊人員清單。
+    RefreshPeople,
+    PeopleLoaded(Result<Vec<punch_writer::ReadUser>, String>),
+    /// 從清單載入第 N 筆到表單。
+    LoadUser(usize),
+    /// 清除選取，回到新增模式。
+    NewPerson,
     ImportCsv,
     ImportFileChosen(Option<PathBuf>),
-    ImportDone(Result<Vec<punch_writer::WriteOutcome>, String>),
+    ImportDone(Result<(Vec<punch_writer::WriteOutcome>, Vec<String>), String>),
     // 取得卡鐘已註冊人員 → 匯出 CSV
     ExportUsers,
     ExportUsersResult(Result<Vec<punch_writer::ReadUser>, String>),
@@ -272,6 +288,14 @@ struct App {
     pending_export: Vec<punch_writer::ReadUser>,
     /// 同名提醒後等待二次確認：記住上次提示的卡號 UID HEX。
     pending_confirm: Option<String>,
+    /// 已回讀的人員清單（人員管理頁）。
+    known_users: Vec<punch_writer::ReadUser>,
+    /// 目前載入要更新／刪除的人員。
+    editing: Option<punch_writer::ReadUser>,
+    /// 刪除二次確認（表單）。
+    delete_armed: bool,
+    /// 清單列刪除二次確認：記住已按第一次的位址。
+    row_delete: Option<u16>,
 
     // 工作匣／單一視窗
     tray: Option<tray::TrayHandle>,
@@ -393,6 +417,10 @@ impl App {
             people_busy: false,
             pending_export: Vec::new(),
             pending_confirm: None,
+            known_users: Vec::new(),
+            editing: None,
+            delete_armed: false,
+            row_delete: None,
             tray: None,
             window_id: None,
             force_quit: false,
@@ -588,26 +616,36 @@ impl App {
             // -- 頁籤 --
             Message::TabSelected(tab) => {
                 self.tab = tab;
+                self.delete_armed = false;
+                self.row_delete = None;
                 Task::none()
             }
             // -- 人員管理 --
             Message::EditCard(s) => {
                 self.edit_card = s;
                 self.pending_confirm = None;
+                self.delete_armed = false;
+                self.row_delete = None;
                 Task::none()
             }
             Message::EditName(s) => {
                 self.edit_name = s;
                 self.pending_confirm = None;
+                self.delete_armed = false;
+                self.row_delete = None;
                 Task::none()
             }
             Message::EditAddr(s) => {
                 self.edit_addr = s;
                 self.pending_confirm = None;
+                self.delete_armed = false;
+                self.row_delete = None;
                 Task::none()
             }
             Message::AccessModeSelected(label) => {
                 self.access_mode = punch_writer::AccessMode::from_label(&label);
+                self.delete_armed = false;
+                self.row_delete = None;
                 Task::none()
             }
             Message::AddPerson => {
@@ -638,6 +676,7 @@ impl App {
                     },
                     addr,
                     mode: self.access_mode,
+                    preserve: None,
                 };
                 self.people_busy = true;
                 self.status_line =
@@ -646,17 +685,55 @@ impl App {
                 Task::perform(
                     async move {
                         let users = Self::read_via_worker(&sync_tx, &ip, port).await?;
-                        Ok((users, entry))
+                        Ok((users, entry, false))
+                    },
+                    Message::AddPersonPrecheck,
+                )
+            }
+            Message::UpdatePerson => {
+                let Some(editing) = self.editing.clone() else {
+                    self.status_line = "請先從清單「載入」要更新的人員".to_string();
+                    return Task::none();
+                };
+                let ip = self.edit_punch_clock_ip.trim().to_string();
+                if ip.is_empty() {
+                    self.status_line = "錯誤：請先在「設定」填寫卡鐘 IP".to_string();
+                    return Task::none();
+                }
+                let port = self.edit_port.trim().parse().unwrap_or(1621);
+                let card = self.edit_card.trim().to_string();
+                if card.is_empty() {
+                    self.status_line = "錯誤：請填卡片號".to_string();
+                    return Task::none();
+                }
+                let entry = punch_writer::PersonEntry {
+                    card_spec: card,
+                    name: if self.edit_name.trim().is_empty() {
+                        None
+                    } else {
+                        Some(self.edit_name.trim().to_string())
+                    },
+                    addr: Some(editing.addr),
+                    mode: self.access_mode,
+                    preserve: Some(editing.raw),
+                };
+                self.people_busy = true;
+                self.status_line = format!("正在更新位址 {} …", editing.addr);
+                let sync_tx = self.clock_sync_tx.clone();
+                Task::perform(
+                    async move {
+                        let users = Self::read_via_worker(&sync_tx, &ip, port).await?;
+                        Ok((users, entry, true))
                     },
                     Message::AddPersonPrecheck,
                 )
             }
             Message::AddPersonPrecheck(res) => {
-                let (users, entry) = match res {
+                let (users, entry, is_update) = match res {
                     Ok(v) => v,
                     Err(msg) => {
                         self.people_busy = false;
-                        self.status_line = format!("新增前讀取失敗：{msg}");
+                        self.status_line = format!("讀取卡鐘人員失敗：{msg}");
                         return Task::none();
                     }
                 };
@@ -668,17 +745,20 @@ impl App {
                         return Task::none();
                     }
                 };
-                // 卡片 UID 是唯一鍵：重複一律阻擋（卡號重用需先刪除舊人員）。
+                // 卡片 UID 是唯一鍵：重複一律阻擋（更新時同一筆位址放行）。
                 if let Some(u) = card_dup(&users, &uid_hex) {
-                    self.people_busy = false;
-                    self.status_line = format!(
-                        "已阻擋：卡號已存在於位址 {}（{}）。請先刪除舊人員，或改用其他卡號。",
-                        u.addr,
-                        u.name.as_deref().unwrap_or("無姓名")
-                    );
-                    return Task::none();
+                    let same_slot = is_update && entry.addr == Some(u.addr);
+                    if !same_slot {
+                        self.people_busy = false;
+                        self.status_line = format!(
+                            "已阻擋：卡號已存在於位址 {}（{}）。請先刪除舊人員，或改用其他卡號。",
+                            u.addr,
+                            u.name.as_deref().unwrap_or("無姓名")
+                        );
+                        return Task::none();
+                    }
                 }
-                // 同名可能是不同人，提醒後再按一次「新增」才寫入。
+                // 同名可能是不同人，提醒後再按一次才寫入（更新同一筆不提醒）。
                 if let Some(n) = entry
                     .name
                     .as_deref()
@@ -686,7 +766,9 @@ impl App {
                     .filter(|n| !n.is_empty())
                 {
                     if let Some(u) = name_dup(&users, n) {
-                        if self.pending_confirm.as_deref() != Some(uid_hex.as_str()) {
+                        let same_slot = is_update && entry.addr == Some(u.addr);
+                        if !same_slot && self.pending_confirm.as_deref() != Some(uid_hex.as_str())
+                        {
                             self.pending_confirm = Some(uid_hex);
                             self.people_busy = false;
                             self.status_line = format!(
@@ -698,7 +780,11 @@ impl App {
                     }
                 }
                 self.pending_confirm = None;
-                self.status_line = "確認無重複，正在新增人員 …".to_string();
+                self.status_line = if is_update {
+                    "確認無重複，正在更新人員 …".to_string()
+                } else {
+                    "確認無重複，正在新增人員 …".to_string()
+                };
                 let sync_tx = self.clock_sync_tx.clone();
                 let ip = self.edit_punch_clock_ip.trim().to_string();
                 let port = self.edit_port.trim().parse().unwrap_or(1621);
@@ -710,7 +796,151 @@ impl App {
             Message::AddPersonDone(res) => {
                 self.people_busy = false;
                 self.pending_confirm = None;
+                self.delete_armed = false;
+                if let Ok(outcomes) = &res {
+                    for o in outcomes.iter().filter(|o| o.ok) {
+                        if let Some(u) = self.known_users.iter_mut().find(|u| u.addr == o.addr) {
+                            u.uid_hex = o.uid_hex.clone();
+                            u.name = o.name.clone();
+                            u.mode = self.access_mode;
+                        }
+                    }
+                }
+                self.editing = None;
                 self.apply_write_results(res);
+                Task::none()
+            }
+            Message::DeletePerson => {
+                let Some(editing) = self.editing.clone() else {
+                    self.status_line = "請先從清單「載入」要刪除的人員".to_string();
+                    return Task::none();
+                };
+                if !self.delete_armed {
+                    self.delete_armed = true;
+                    self.status_line = format!(
+                        "確定刪除位址 {}（{}）？人臉也會一併清除。再按一次「刪除」確認。",
+                        editing.addr,
+                        editing.name.as_deref().unwrap_or("無姓名")
+                    );
+                    return Task::none();
+                }
+                let ip = self.edit_punch_clock_ip.trim().to_string();
+                if ip.is_empty() {
+                    self.status_line = "錯誤：請先在「設定」填寫卡鐘 IP".to_string();
+                    return Task::none();
+                }
+                let port = self.edit_port.trim().parse().unwrap_or(1621);
+                let addr = editing.addr;
+                self.people_busy = true;
+                self.delete_armed = false;
+                self.status_line = format!("正在刪除位址 {addr} …");
+                let sync_tx = self.clock_sync_tx.clone();
+                Task::perform(
+                    async move {
+                        let res = Self::delete_via_worker(&sync_tx, &ip, port, addr).await;
+                        (addr, res)
+                    },
+                    |(addr, res)| Message::DeleteDone(addr, res),
+                )
+            }
+            Message::DeleteRow(addr) => {
+                if self.row_delete != Some(addr) {
+                    self.row_delete = Some(addr);
+                    self.status_line = format!(
+                        "確定刪除位址 {addr}？人臉也會一併清除。再按一次「刪除」確認。"
+                    );
+                    return Task::none();
+                }
+                let ip = self.edit_punch_clock_ip.trim().to_string();
+                if ip.is_empty() {
+                    self.status_line = "錯誤：請先在「設定」填寫卡鐘 IP".to_string();
+                    return Task::none();
+                }
+                let port = self.edit_port.trim().parse().unwrap_or(1621);
+                self.row_delete = None;
+                self.people_busy = true;
+                self.status_line = format!("正在刪除位址 {addr} …");
+                let sync_tx = self.clock_sync_tx.clone();
+                Task::perform(
+                    async move {
+                        let res = Self::delete_via_worker(&sync_tx, &ip, port, addr).await;
+                        (addr, res)
+                    },
+                    |(addr, res)| Message::DeleteDone(addr, res),
+                )
+            }
+            Message::DeleteDone(addr, res) => {
+                self.people_busy = false;
+                match res {
+                    Ok(msg) => {
+                        self.known_users.retain(|u| u.addr != addr);
+                        if self.editing.as_ref().map(|u| u.addr) == Some(addr) {
+                            self.editing = None;
+                        }
+                        self.status_line = msg.clone();
+                        self.push_people_log(format!("✓ {msg}"));
+                    }
+                    Err(msg) => {
+                        self.status_line = format!("刪除失敗：{msg}");
+                        self.push_people_log(format!("✗ 刪除失敗：{msg}"));
+                    }
+                }
+                Task::none()
+            }
+            Message::RefreshPeople => {
+                let ip = self.edit_punch_clock_ip.trim().to_string();
+                if ip.is_empty() {
+                    self.status_line = "錯誤：請先在「設定」填寫卡鐘 IP".to_string();
+                    return Task::none();
+                }
+                let port = self.edit_port.trim().parse().unwrap_or(1621);
+                self.people_busy = true;
+                self.status_line = format!("正在從卡鐘回讀已註冊人員（{ip}:{port}）…");
+                let sync_tx = self.clock_sync_tx.clone();
+                Task::perform(
+                    async move { Self::read_via_worker(&sync_tx, &ip, port).await },
+                    Message::PeopleLoaded,
+                )
+            }
+            Message::PeopleLoaded(res) => {
+                self.people_busy = false;
+                match res {
+                    Ok(users) => {
+                        let n = users.len();
+                        self.known_users = users;
+                        self.row_delete = None;
+                        self.status_line = format!("已載入 {n} 位已註冊人員");
+                    }
+                    Err(msg) => {
+                        self.status_line = format!("讀取已註冊人員失敗：{msg}");
+                    }
+                }
+                Task::none()
+            }
+            Message::LoadUser(i) => {
+                if let Some(u) = self.known_users.get(i).cloned() {
+                    self.edit_card = u.uid_hex.clone();
+                    self.edit_name = u.name.clone().unwrap_or_default();
+                    self.edit_addr = u.addr.to_string();
+                    self.access_mode = u.mode;
+                    self.status_line = format!("已載入位址 {}，修改後按「更新」", u.addr);
+                    self.editing = Some(u);
+                    self.delete_armed = false;
+                    self.row_delete = None;
+                    self.pending_confirm = None;
+                }
+                Task::none()
+            }
+            Message::NewPerson => {
+                self.editing = None;
+                self.delete_armed = false;
+                self.row_delete = None;
+                self.pending_confirm = None;
+                self.edit_card.clear();
+                self.edit_name.clear();
+                self.edit_addr.clear();
+                self.access_mode = punch_writer::AccessMode::Card;
+                self.status_line = "新增模式".to_string();
                 Task::none()
             }
             Message::ImportCsv => Task::perform(
@@ -734,7 +964,12 @@ impl App {
                     async move {
                         let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
                         let entries = punch_writer::parse_csv(&bytes)?;
-                        Self::write_via_worker(&sync_tx, &ip, port, entries).await
+                        let users = Self::read_via_worker(&sync_tx, &ip, port).await?;
+                        let (kept, skipped) =
+                            punch_writer::filter_new_entries(entries, &users);
+                        let outcomes =
+                            Self::write_via_worker(&sync_tx, &ip, port, kept).await?;
+                        Ok((outcomes, skipped))
                     },
                     Message::ImportDone,
                 )
@@ -745,7 +980,15 @@ impl App {
             }
             Message::ImportDone(res) => {
                 self.people_busy = false;
-                self.apply_write_results(res);
+                match res {
+                    Ok((outcomes, skipped)) => {
+                        for s in &skipped {
+                            self.push_people_log(format!("略過：{s}"));
+                        }
+                        self.apply_write_results(Ok(outcomes));
+                    }
+                    Err(e) => self.apply_write_results(Err(e)),
+                }
                 Task::none()
             }
             Message::ExportUsers => {
@@ -772,6 +1015,7 @@ impl App {
                     return Task::none();
                 }
                 self.pending_export = users;
+                self.known_users = self.pending_export.clone();
                 Task::perform(
                     async move {
                         rfd::AsyncFileDialog::new()
@@ -956,6 +1200,28 @@ async fn write_via_worker(
         .map_err(|_| "同步 worker 未回應寫入結果".to_string())?
 }
 
+/// 把刪除委託給 clock-sync worker（先釋放 session，避免撞單一 master 規則）。
+async fn delete_via_worker(
+    sync_tx: &tokio::sync::mpsc::UnboundedSender<crate::ua::ClockSyncCmd>,
+    ip: &str,
+    port: u16,
+    addr: u16,
+) -> Result<String, String> {
+    let (reply, rx) = tokio::sync::oneshot::channel();
+    sync_tx
+        .send(crate::ua::ClockSyncCmd::DeleteUser {
+            ip: ip.to_string(),
+            port,
+            addr,
+            reply,
+        })
+        .map_err(|_| "同步 worker 已結束".to_string())?;
+    tokio::time::timeout(Duration::from_secs(60), rx)
+        .await
+        .map_err(|_| "等待卡鐘刪除回應逾時（60 秒）".to_string())?
+        .map_err(|_| "同步 worker 未回應刪除結果".to_string())?
+}
+
 /// 把全範圍回讀委託給 clock-sync worker（同樣先釋放 session，避免撞單一 master 規則）。
 async fn read_via_worker(
     sync_tx: &tokio::sync::mpsc::UnboundedSender<crate::ua::ClockSyncCmd>,
@@ -1108,8 +1374,17 @@ async fn read_via_worker(
 
     /// 人員管理頁：單筆新增＋批次匯入＋寫入紀錄
     fn people_view(&self) -> Element<'_, Message, Theme, iced::Renderer> {
+        let title = match &self.editing {
+            Some(u) => format!("編輯人員（位址 {}）", u.addr),
+            None => "新增人員".to_string(),
+        };
+        let addr_hint = if self.editing.is_some() {
+            "更新時位址固定"
+        } else {
+            "留空＝自動找下一個空位"
+        };
         let form = column![
-            text("新增人員").size(18),
+            text(title).size(18),
             row![
                 text("卡號    "),
                 text_input("64867:29942 或 16碼HEX", &self.edit_card)
@@ -1126,9 +1401,9 @@ async fn read_via_worker(
             .spacing(8),
             row![
                 text("位址    "),
-                text_input("留空＝自動找下一個空位", &self.edit_addr)
+                text_input(addr_hint, &self.edit_addr)
                     .on_input(Message::EditAddr)
-                    .width(Length::Fixed(120.0)),
+                    .width(Length::Fixed(150.0)),
             ]
             .spacing(8),
             row![
@@ -1141,8 +1416,26 @@ async fn read_via_worker(
             .spacing(8),
             row![
                 button("新增人員").on_press(Message::AddPerson),
-                button("匯入 CSV（批次新增）").on_press(Message::ImportCsv),
-                button("取得已註冊人員並匯出 CSV").on_press(Message::ExportUsers),
+                if self.editing.is_some() {
+                    button("更新人員").on_press(Message::UpdatePerson)
+                } else {
+                    button("更新人員")
+                },
+                if self.editing.is_some() {
+                    button(if self.delete_armed {
+                        "確認刪除"
+                    } else {
+                        "刪除人員"
+                    })
+                    .on_press(Message::DeletePerson)
+                } else {
+                    button("刪除人員")
+                },
+                if self.editing.is_some() {
+                    button("清除選取").on_press(Message::NewPerson)
+                } else {
+                    button("清除選取")
+                },
                 if self.people_busy {
                     text("處理中…").size(13)
                 } else {
@@ -1150,10 +1443,57 @@ async fn read_via_worker(
                 },
             ]
             .spacing(8),
+            row![
+                button("匯入 CSV（批次新增）").on_press(Message::ImportCsv),
+                button("重新整理清單").on_press(Message::RefreshPeople),
+                button("匯出 CSV").on_press(Message::ExportUsers),
+            ]
+            .spacing(8),
             text("批次匯入格式：每行 ─ 卡號,姓名（姓名可省略）；卡號為 `site:card` 或 16碼 HEX；檔案支援 UTF-8 / Big5")
                 .size(12),
         ]
         .spacing(8);
+
+        let list = self.known_users.iter().enumerate().fold(
+            column![].spacing(2),
+            |col, (i, u)| {
+                col.push(
+                    row![
+                        text(format!("{:>4}", u.addr)).size(13),
+                        text(u.name.as_deref().unwrap_or("－"))
+                            .size(13)
+                            .width(Length::Fixed(110.0)),
+                        text(u.uid_hex.as_str()).size(13),
+                        text(u.mode.label()).size(12),
+                        button("載入").on_press(Message::LoadUser(i)),
+                        button(if self.row_delete == Some(u.addr) {
+                            "確認刪除"
+                        } else {
+                            "刪除"
+                        })
+                        .on_press(Message::DeleteRow(u.addr)),
+                    ]
+                    .spacing(8),
+                )
+            },
+        );
+        let list_area = scrollable(
+            column![
+                row![
+                    text("已註冊人員").size(18),
+                    text(if self.known_users.is_empty() {
+                        "（尚未載入，按「重新整理清單」）"
+                    } else {
+                        ""
+                    })
+                    .size(12),
+                ]
+                .spacing(8),
+                list,
+            ]
+            .spacing(4),
+        )
+        .height(Length::Fixed(220.0));
 
         let log_rows = self
             .people_log
@@ -1174,7 +1514,7 @@ async fn read_via_worker(
         )
         .height(Length::Fill);
 
-        column![form, log_area].spacing(12).into()
+        column![form, list_area, log_area].spacing(12).into()
     }
 
     /// 設定頁：卡鐘與兩套後台設定
@@ -1377,6 +1717,7 @@ mod duplicate_check_tests {
             expire: None,
             level: 0,
             name: name.map(str::to_string),
+            raw: [0u8; 24],
         }
     }
 

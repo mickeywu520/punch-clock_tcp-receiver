@@ -56,6 +56,13 @@ pub enum ClockSyncCmd {
         end: u16,
         reply: tokio::sync::oneshot::Sender<Result<Vec<crate::punch_writer::ReadUser>, String>>,
     },
+    /// GUI 刪除人員：worker 先釋放 session，再以一次性連線 85H 刪人員、8FH 0x32 清人臉。
+    DeleteUser {
+        ip: String,
+        port: u16,
+        addr: u16,
+        reply: tokio::sync::oneshot::Sender<Result<String, String>>,
+    },
 }
 
 /// Parsed RTC reading (`24H` echo / function `0x03`).
@@ -266,6 +273,9 @@ pub async fn run_clock_sync(
             Ok(Some(ClockSyncCmd::ReadUsers { ip, port, start, end, reply })) => {
                 read_users_oneshot(&ip, port, start, end, reply).await;
             }
+            Ok(Some(ClockSyncCmd::DeleteUser { ip, port, addr, reply })) => {
+                delete_user_oneshot(&ip, port, addr, reply).await;
+            }
             Ok(None) => return Ok(()),
             Err(_) => {}
         }
@@ -314,6 +324,9 @@ pub async fn run_clock_sync(
             }
             Ok(Some(ClockSyncCmd::ReadUsers { ip, port, start, end, reply })) => {
                 read_users_oneshot(&ip, port, start, end, reply).await;
+            }
+            Ok(Some(ClockSyncCmd::DeleteUser { ip, port, addr, reply })) => {
+                delete_user_oneshot(&ip, port, addr, reply).await;
             }
             Ok(None) => return Ok(()),
             Err(_) => {}
@@ -409,6 +422,14 @@ async fn manage_session(
                     let _ = reply.send(res);
                     return Ok(());
                 }
+                Some(ClockSyncCmd::DeleteUser { ip, port, addr, reply }) => {
+                    info!(%ip, port, addr, "delete: worker 接手刪除，先釋放 session");
+                    drop(stream);
+                    let res = crate::punch_writer::delete_user(&ip, port, 1, addr).await;
+                    info!(ok = matches!(res, Ok(_)), "delete: worker 刪除結束，回傳結果給 UI");
+                    let _ = reply.send(res);
+                    return Ok(());
+                }
                 None => return Ok(()),
             },
         }
@@ -444,6 +465,18 @@ async fn read_users_oneshot(
 ) {
     info!(%ip, port, start, end, "read: worker（無 session）直接一次性回讀");
     let res = crate::punch_writer::read_users(ip, port, 1, start, end).await;
+    let _ = reply.send(res);
+}
+
+/// 一次性刪除（worker 沒有活躍 session 時使用）。
+async fn delete_user_oneshot(
+    ip: &str,
+    port: u16,
+    addr: u16,
+    reply: tokio::sync::oneshot::Sender<Result<String, String>>,
+) {
+    info!(%ip, port, addr, "delete: worker（無 session）直接一次性刪除");
+    let res = crate::punch_writer::delete_user(ip, port, 1, addr).await;
     let _ = reply.send(res);
 }
 
