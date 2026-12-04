@@ -5,6 +5,9 @@ use serde::{Deserialize, Serialize};
 pub struct DeviceMeta {
     pub maker: String,
     pub model: String,
+    /// 教室/地點；由 GUI 設定，未設定時 API 送 `null`。
+    #[serde(default)]
+    pub classroom: Option<String>,
 }
 
 impl Default for DeviceMeta {
@@ -12,6 +15,7 @@ impl Default for DeviceMeta {
         Self {
             maker: "SOYAL".to_string(),
             model: "AR837EF".to_string(),
+            classroom: None,
         }
     }
 }
@@ -46,6 +50,10 @@ pub struct GcpDevice {
     /// Semantic alias of `source_sub_code` (SOYAL Port Number: 17 main port,
     /// 18 WG1, 19 WG2, 1..=16 RS485 sub readers). PRD §5.2.
     pub port_number: u32,
+    /// 教室/地點；來源為 receiver 設定（`device.classroom`）。
+    /// `default` 讓升級前寫入 spool 的舊事件仍能重送。
+    #[serde(default)]
+    pub classroom: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -137,6 +145,7 @@ impl GcpPunchEvent {
                 ip: peer_ip.to_string(),
                 source_sub_code: p.sub_code,
                 port_number: p.sub_code,
+                classroom: device.classroom.clone(),
             },
             event: GcpEvent {
                 function_code: p.function_code,
@@ -210,7 +219,8 @@ mod tests {
 
     #[test]
     fn converts_and_splits_card() {
-        let dev = DeviceMeta::default();
+        let mut dev = DeviceMeta::default();
+        dev.classroom = Some("中和教室".into());
         let now = chrono::Utc::now().fixed_offset();
         let gcp = GcpPunchEvent::from_punch(&sample(), &dev, "10.0.0.5", "recv-1", now);
         assert_eq!(gcp.card.uid_hex, "00000000D4B81403");
@@ -221,9 +231,31 @@ mod tests {
         assert_eq!(gcp.device.node_id, 1);
         assert_eq!(gcp.device.source_sub_code, 17);
         assert_eq!(gcp.device.port_number, 17);
+        assert_eq!(gcp.device.classroom.as_deref(), Some("中和教室"));
         assert_eq!(gcp.event.event_code, "M11");
         assert_eq!(gcp.message_type, "punch_event");
         assert!(gcp.occurred_at.ends_with("+08:00"));
         assert!(serde_json::to_value(&gcp).is_ok());
+    }
+
+    #[test]
+    fn deserializes_legacy_spool_event_without_classroom() {
+        // 升級前寫入 spool 的舊事件沒有 device.classroom，重送時不可被丟棄。
+        let raw = r#"{
+            "schema_version": "v1",
+            "event_id": "legacy",
+            "message_type": "punch_event",
+            "occurred_at": "2026-09-25T22:30:23+08:00",
+            "received_at": "2026-09-25T14:30:25+00:00",
+            "device": {"maker":"SOYAL","model":"AR837EF","node_id":1,"ip":"192.168.1.127","source_sub_code":17,"port_number":17},
+            "event": {"function_code":11,"event_code":"M11","description":"Normal Access","door_no":0},
+            "card": {"uid_hex":"00000000FD6374F6","uid_decimal":4251153654,"card_number_hi":64867,"card_number_lo":29942,"site_code":64867,"card_code":29942},
+            "person": {"alias":"","user_id":null},
+            "punch": {"punch_type":"unknown","duty_code":null,"duty_label":null},
+            "ingested_by": {"receiver_id":"punch-clock-01"},
+            "raw_message": ""
+        }"#;
+        let ev: GcpPunchEvent = serde_json::from_str(raw).unwrap();
+        assert_eq!(ev.device.classroom, None);
     }
 }

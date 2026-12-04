@@ -140,6 +140,7 @@ mod local_ip_tests {
 pub struct InitialSettings {
     pub punch_clock_ip: String,
     pub command_port: String,
+    pub classroom: String,
     pub endpoint: String,
     pub api_key: String,
     pub hr_endpoint: String,
@@ -180,6 +181,7 @@ pub enum Message {
     Ui(UiEvent),
     EditPunchClockIp(String),
     EditPort(String),
+    EditClassroom(String),
     EditEndpoint(String),
     EditApiKey(String),
     EditHrEndpoint(String),
@@ -238,6 +240,7 @@ struct App {
     local_ips: Vec<String>,
     edit_punch_clock_ip: String,
     edit_port: String,
+    edit_classroom: String,
     edit_endpoint: String,
     edit_api_key: String,
     edit_hr_endpoint: String,
@@ -343,6 +346,7 @@ impl App {
             } else {
                 flags.initial.command_port
             },
+            edit_classroom: flags.initial.classroom,
             edit_endpoint: flags.initial.endpoint,
             edit_api_key: flags.initial.api_key,
             edit_hr_endpoint: flags.initial.hr_endpoint,
@@ -465,6 +469,10 @@ impl App {
                 self.edit_port = s;
                 Task::none()
             }
+            Message::EditClassroom(s) => {
+                self.edit_classroom = s;
+                Task::none()
+            }
             Message::EditEndpoint(s) => {
                 self.edit_endpoint = s;
                 Task::none()
@@ -486,6 +494,7 @@ impl App {
                 let external = self.external.clone();
                 let punch_ip = self.edit_punch_clock_ip.trim().to_string();
                 let port = self.edit_port.trim().to_string();
+                let classroom = self.edit_classroom.trim().to_string();
                 let endpoint = self.edit_endpoint.trim().to_string();
                 let api_key = self.edit_api_key.trim().to_string();
                 let hr_endpoint = self.edit_hr_endpoint.trim().to_string();
@@ -493,8 +502,8 @@ impl App {
                 Task::perform(
                     async move {
                         save_config(
-                            external, cfg_path, punch_ip, port, endpoint, api_key, hr_endpoint,
-                            hr_api_key,
+                            external, cfg_path, punch_ip, port, classroom, endpoint, api_key,
+                            hr_endpoint, hr_api_key,
                         )
                         .await
                     },
@@ -1104,6 +1113,13 @@ async fn read_via_worker(
                 Some(s) => text(s).size(13),
                 None => text(""),
             },
+            row![
+                text("教室名稱  "),
+                text_input("例：中和教室", &self.edit_classroom)
+                    .on_input(Message::EditClassroom)
+                    .width(Length::Fixed(200.0)),
+            ]
+            .spacing(8),
             text("GCP 後台").size(18),
             row![
                 text("Endpoint "),
@@ -1164,6 +1180,7 @@ async fn save_config(
     cfg_path: Option<PathBuf>,
     punch_ip: String,
     port: String,
+    classroom: String,
     endpoint: String,
     api_key: String,
     hr_endpoint: String,
@@ -1175,6 +1192,11 @@ async fn save_config(
     if let Ok(p) = port.parse::<u16>() {
         cfg.punch_clock.command_port = p;
     }
+    cfg.device.classroom = if classroom.is_empty() {
+        None
+    } else {
+        Some(classroom)
+    };
     cfg.gcp.endpoint_url = if endpoint.is_empty() {
         None
     } else {

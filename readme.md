@@ -49,6 +49,7 @@ Copy-Item config.example.json config.json   # PowerShell
 | `listen.mode` | - | `text` | 目前僅支援 `text` |
 | `ui.enabled` | `PUNCH_UI_ENABLED` | `true` | `0`＝關閉 UI，等同 `--headless` |
 | `punch_clock.ip` / `command_port` | - | - | 卡鐘指令埠（校時／寫入人員用，實測 `192.168.1.127:1621`） |
+| `device.classroom` | - | 無 | 教室名稱（GUI「設定 → 教室名稱」可改；未設定時 API 送 `null`） |
 | `gcp.endpoint_url` | `PUNCH_GCP_URL` | 無 | GCP 收件 URL（POST JSON，後台為 `/api/v1/punch-events`） |
 | `gcp.bearer_token` | `PUNCH_GCP_TOKEN` | 無 | `Authorization: Bearer` |
 | `gcp.api_key_value` | `PUNCH_GCP_API_KEY` | 無 | header 驗證（後台 `PUNCH_API_KEY`） |
@@ -196,7 +197,7 @@ python tools/punch_admin.py del-user --host 192.168.1.127 --port 1621 \
       "message_type": "punch_event",
       "occurred_at": "2026-09-25T22:30:23+08:00",
       "received_at": "2026-09-25T14:30:25.559073+00:00",
-      "device": { "maker": "SOYAL", "model": "AR837EF", "node_id": 0, "ip": "192.168.1.127", "source_sub_code": 17, "port_number": 17 },
+      "device": { "maker": "SOYAL", "model": "AR837EF", "node_id": 0, "ip": "192.168.1.127", "source_sub_code": 17, "port_number": 17, "classroom": "中和教室" },
       "event":  { "function_code": 11, "event_code": "M11", "description": "Normal Access", "door_no": 1 },
       "card":   { "uid_hex": "00000000FD6374F6", "uid_decimal": 4251153654, "card_number_hi": 64867, "card_number_lo": 29942, "site_code": 64867, "card_code": 29942 },
       "person": { "alias": "", "user_id": null },
@@ -219,7 +220,7 @@ python tools/punch_admin.py del-user --host 192.168.1.127 --port 1621 \
       "message_type": "punch_event",
       "occurred_at": "2026-09-25T21:59:31+08:00",
       "received_at": "2026-09-25T13:59:51.462279+00:00",
-      "device": { "maker": "SOYAL", "model": "AR837EF", "node_id": 1, "ip": "192.168.1.127", "source_sub_code": 17, "port_number": null },
+      "device": { "maker": "SOYAL", "model": "AR837EF", "node_id": 1, "ip": "192.168.1.127", "source_sub_code": 17, "port_number": null, "classroom": "中和教室" },
       "event":  { "function_code": 24, "event_code": "M24", "description": "Controller Power On", "door_no": 0 },
       "card":   { "uid_hex": "", "uid_decimal": null, "card_number_hi": null, "card_number_lo": null, "site_code": null, "card_code": null },
       "person": { "alias": "", "user_id": null },
@@ -248,6 +249,7 @@ python tools/punch_admin.py del-user --host 192.168.1.127 --port 1621 \
 | `device.ip` | string | 是 | 連線來源 IP |
 | `device.source_sub_code` | int | 是 | TEXT `[ ]` 中間欄＝**Port Number**（`881E §4.1 Data 8`：17 主埠、18 WG1、19 WG2、1~16 多門子機）。欄位名沿用 v1 實作，語意化別名見下行，**不刪除** |
 | `device.port_number` | int\|null | 否 | 與 `device.source_sub_code` 同值之語意化別名。**v1.6 已產生**（無值時 `null`） |
+| `device.classroom` | string\|null | 否 | 教室/地點；由 receiver GUI 設定（`config.json` 的 `device.classroom`）。未設定時 `null`。**2026-12-04 新增** |
 | `event.function_code` | int | 是 | 十進位事件碼（M 碼數值） |
 | `event.event_code` | string | 是 | `M{code}` |
 | `event.description` | string | 是 | 事件描述（機端提供者優先，缺省用內建對照表） |
@@ -269,6 +271,14 @@ python tools/punch_admin.py del-user --host 192.168.1.127 --port 1621 \
 | `raw_message` | string | 是 | 原始接收行（保留稽核） |
 
 > 後台解析必須**容忍缺欄位**（上表必填外皆可缺，不視為錯誤）。本系統後端（禾笙 HR v1.9）**只認 `card.uid_hex`**（缺時以 `uid_decimal` 換算），`card_number_hi+lo` / `site_code` / `card_code` 一律忽略。
+
+### 7.2.1 教室識別 `device.classroom`（2026-12-04 新增）
+
+- 一台中轉程式對應一間教室。教室名稱在 GUI「設定 → 教室名稱」輸入，儲存後寫入 `config.json` 的 `device.classroom`。
+- 未設定或清空時，API 欄位為 `null`；後台必須容忍缺欄位。
+- 後台建議：`punch_raw_events` 增一欄 `classroom`（string, nullable），直接寫入 `event.device.classroom`；`attendance_daily` 若需要「按教室查詢」再加。
+- 教室名稱即識別碼：上線後改名會讓歷史資料對不上，改名時請一併更新歷史資料。
+- 相容性：升級前已寫入 spool 的舊事件沒有 `device.classroom`，重送時仍可正常解析（`serde(default)`），不會被丟棄。
 
 ### 7.3 傳輸與認證
 
@@ -363,3 +373,11 @@ python tools/punch_admin.py del-user --host 192.168.1.127 --port 1621 \
 - 上/下班分類 `punch_type` 為時間窗啟發式（`classify.windows`），最終判定請於 GCP 側以業務規則覆核（`PRD.md` 附錄 B：TEXT 模式無 Duty code）。
 - 8031 TEXT 取不到之欄位（`user_address`／`user_level`／`duty_code`／`duty_label`）一律 `null`（§7.2）。
 - 人員寫入／讀取（`tools/punch_admin.py` 與 GUI 人員管理）直接操作卡鐘指令埠；人員／白名單同步之完整前提見 `PRD.md` §7。
+
+## Note:
+卡鐘預設後台: SuperAdm / 721568
+
+
+禾笙SMTP(密碼)
+heshengeducation@gmail.com
+iopr mdzd ywtt jdhn

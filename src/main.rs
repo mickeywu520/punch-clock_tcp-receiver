@@ -139,6 +139,7 @@ fn main() -> anyhow::Result<()> {
                     initial: ui::InitialSettings {
                         punch_clock_ip: g.punch_clock.ip.clone().unwrap_or_default(),
                         command_port: g.punch_clock.command_port.to_string(),
+                        classroom: g.device.classroom.clone().unwrap_or_default(),
                         endpoint: g.gcp.endpoint_url.clone().unwrap_or_default(),
                         api_key: g.gcp.api_key_value.clone().unwrap_or_default(),
                         hr_endpoint: g.hr.endpoint_url.clone().unwrap_or_default(),

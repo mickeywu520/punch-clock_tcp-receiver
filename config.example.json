@@ -26,7 +26,8 @@
   },
   "device": {
     "maker": "SOYAL",
-    "model": "AR837EF"
+    "model": "AR837EF",
+    "classroom": null
   },
   "receiver_id": "punch-clock-01",
   "timezone_offset_seconds": 28800,
