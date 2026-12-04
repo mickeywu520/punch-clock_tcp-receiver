@@ -61,5 +61,13 @@
     "batch_enabled": false,
     "batch_max_items": 100,
     "batch_flush_interval_secs": 5
+  },
+  "cloud": {
+    "endpoint_url": "https://api.hsedu.com.tw/clock",
+    "api_key": null,
+    "agent_id": "nangong-01",
+    "timeout_secs": 120,
+    "auto_upload": false,
+    "interval_minutes": 60
   }
 }

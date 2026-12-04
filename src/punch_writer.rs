@@ -38,6 +38,14 @@ pub const CMD_READ_RTC: u8 = 0x24; // 讀取時間＋韌體版本（連線暖身
 pub const CMD_ERASE_USER: u8 = 0x85; // 刪除人員（位址區間）
 pub const CMD_FACE: u8 = 0x8F; // 人臉模板
 pub const FACE_DELETE: u8 = 0x32; // 刪除已註冊人臉
+pub const FACE_READ: u8 = 0x33; // 讀取人臉
+pub const FACE_WRITE: u8 = 0x34; // 寫入人臉
+pub const FACE_TEMPLATE: usize = 784;
+pub const FACE_CHUNK: usize = 200;
+pub const FACE_GAP: Duration = Duration::from_millis(500);
+
+pub const CMD_SYSTEM: u8 = 0xA6; // 系統指令
+pub const SYS_REBOOT: u8 = 0xFD; // 重開機（A6 FD）
 
 /// 是否為寫入指令的「終結」回應碼（ACK/NACK/認證/協定錯誤）。
 pub fn is_terminal(cmd: u8) -> bool {
@@ -150,6 +158,23 @@ pub fn checksum(body: &[u8]) -> (u8, u8) {
         total += b as u32;
     }
     (xor, ((total + xor as u32) & 0xFF) as u8)
+}
+
+/// 組出 SOYAL 長封包（8FH 人臉資料用）。
+pub fn build_large(did: u8, cmd: u8, data: &[u8]) -> Vec<u8> {
+    let mut body = Vec::with_capacity(data.len() + 2);
+    body.push(did);
+    body.push(cmd);
+    body.extend_from_slice(data);
+    let (xor, total) = checksum(&body);
+    let len = (body.len() + 2) as u16;
+    let mut pkt = Vec::with_capacity(6 + body.len() + 2);
+    pkt.extend_from_slice(&HEAD_LARGE);
+    pkt.extend_from_slice(&len.to_be_bytes());
+    pkt.extend_from_slice(&body);
+    pkt.push(xor);
+    pkt.push(total);
+    pkt
 }
 
 /// 組出 SOYAL 短封包。
@@ -728,6 +753,147 @@ pub async fn read_users(
     }
     info!(ip, port, n = users.len(), "read: 人員回讀完成");
     Ok(users)
+}
+
+/// 8FH 0x33 讀取單一人臉模板（784 bytes，4 段，每段間隔 500ms）。
+pub async fn read_face(ip: &str, port: u16, did: u8, addr: u16) -> Result<Vec<u8>, String> {
+    let mut conn = Conn::open(ip, port).await?;
+    warm_up(&mut conn, did, OP_TIMEOUT).await?;
+    read_face_on(&mut conn, did, addr).await
+}
+
+async fn read_face_on(conn: &mut Conn, did: u8, addr: u16) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(FACE_TEMPLATE);
+    let mut offset = 0usize;
+    while offset < FACE_TEMPLATE {
+        let size = (FACE_TEMPLATE - offset).min(FACE_CHUNK) as u16;
+        let mut data = vec![FACE_READ];
+        data.extend_from_slice(&u32::from(addr).to_be_bytes());
+        data.extend_from_slice(&(offset as u16).to_be_bytes());
+        data.extend_from_slice(&size.to_be_bytes());
+        let pkt = build_large(did, CMD_FACE, &data);
+        let r = conn.request(&pkt, OP_TIMEOUT).await?;
+        if r.cmd != CMD_DATA {
+            return Err(format!("8FH 0x33 回覆 0x{:02X}", r.cmd));
+        }
+        let payload = r.data.get(1..).ok_or("8FH 0x33 回覆為空")?;
+        if payload.len() < usize::from(size) {
+            return Err(format!(
+                "8FH 0x33 資料不足：{} < {}",
+                payload.len(),
+                size
+            ));
+        }
+        out.extend_from_slice(&payload[..usize::from(size)]);
+        offset += usize::from(size);
+        if offset < FACE_TEMPLATE {
+            tokio::time::sleep(FACE_GAP).await;
+        }
+    }
+    Ok(out)
+}
+
+/// 探測某位址是否已有人臉（0x33 第一段，不讀完整模板）。
+pub async fn has_face(ip: &str, port: u16, did: u8, addr: u16) -> bool {
+    let mut conn = match Conn::open(ip, port).await {
+        Ok(c) => c,
+        Err(_) => return false,
+    };
+    if warm_up(&mut conn, did, OP_TIMEOUT).await.is_err() {
+        return false;
+    }
+    let mut data = vec![FACE_READ];
+    data.extend_from_slice(&u32::from(addr).to_be_bytes());
+    data.extend_from_slice(&0u16.to_be_bytes());
+    data.extend_from_slice(&(FACE_CHUNK as u16).to_be_bytes());
+    match conn
+        .request(&build_large(did, CMD_FACE, &data), OP_TIMEOUT)
+        .await
+    {
+        Ok(r) => r.cmd == CMD_DATA && r.data.len() > 1,
+        Err(_) => false,
+    }
+}
+
+/// 8FH 0x32 + 0x34 寫入單一人臉模板；寫入前一定先刪除。
+pub async fn write_face(
+    ip: &str,
+    port: u16,
+    did: u8,
+    addr: u16,
+    blob: &[u8],
+) -> Result<(), String> {
+    if blob.len() != FACE_TEMPLATE {
+        return Err(format!(
+            "人臉模板長度應為 {FACE_TEMPLATE}，收到 {}",
+            blob.len()
+        ));
+    }
+    let mut conn = Conn::open(ip, port).await?;
+    warm_up(&mut conn, did, OP_TIMEOUT).await?;
+
+    let mut del = vec![FACE_DELETE];
+    del.extend_from_slice(&u32::from(addr).to_be_bytes());
+    del.extend_from_slice(&u32::from(addr).to_be_bytes());
+    let r = conn
+        .request(&build_short(did, CMD_FACE, &del), OP_TIMEOUT)
+        .await?;
+    if r.cmd != ECHO_ACK && r.cmd != ECHO_NACK {
+        return Err(format!("8FH 0x32 回覆 0x{:02X}", r.cmd));
+    }
+
+    let mut offset = 0usize;
+    while offset < FACE_TEMPLATE {
+        let chunk = &blob[offset..(offset + FACE_CHUNK).min(FACE_TEMPLATE)];
+        let mut data = vec![FACE_WRITE];
+        data.extend_from_slice(&u32::from(addr).to_be_bytes());
+        data.extend_from_slice(&(FACE_TEMPLATE as u16).to_be_bytes());
+        data.extend_from_slice(&(offset as u16).to_be_bytes());
+        data.extend_from_slice(&(chunk.len() as u16).to_be_bytes());
+        data.extend_from_slice(chunk);
+        let pkt = build_large(did, CMD_FACE, &data);
+        let r = conn.request(&pkt, OP_TIMEOUT).await?;
+        if r.cmd != ECHO_ACK {
+            return Err(format!("8FH 0x34 回覆 0x{:02X}", r.cmd));
+        }
+        offset += chunk.len();
+        if offset < FACE_TEMPLATE {
+            tokio::time::sleep(FACE_GAP).await;
+        }
+    }
+    Ok(())
+}
+
+/// A6 FD 重開機。卡鐘可能在回 ACK 前就斷線，視為指令已送出。
+pub async fn reboot_clock(ip: &str, port: u16, did: u8) -> Result<(), String> {
+    let mut conn = Conn::open(ip, port).await?;
+    let pkt = build_short(did, CMD_SYSTEM, &[SYS_REBOOT]);
+    match conn.request(&pkt, OP_TIMEOUT).await {
+        Ok(r) if r.cmd == ECHO_ACK => Ok(()),
+        Ok(r) => Err(format!("卡鐘回應 0x{:02X}", r.cmd)),
+        Err(e) if e.contains("EOF") || e.contains("中斷") => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// 2EH 寫入單一姓名（更新雲端同步的姓名用）。
+pub async fn write_alias(
+    ip: &str,
+    port: u16,
+    did: u8,
+    addr: u16,
+    name: &str,
+) -> Result<(), String> {
+    let data = build_alias_data(addr, name, encoding_rs::BIG5)?;
+    let mut conn = Conn::open(ip, port).await?;
+    warm_up(&mut conn, did, OP_TIMEOUT).await?;
+    let r = conn
+        .request(&build_short(did, CMD_WRITE_ALIAS, &data), OP_TIMEOUT)
+        .await?;
+    if r.cmd != ECHO_ACK {
+        return Err(format!("2EH 回覆 0x{:02X}", r.cmd));
+    }
+    Ok(())
 }
 
 /// 把回讀的人員轉成 CSV（第一行表頭），供 Excel 開啟。欄位：
@@ -1343,6 +1509,28 @@ mod tests {
         u.name = Some("李雅英".to_string());
         let csv = users_csv(&[u]);
         assert!(csv.contains("2,\"李雅英\",\"64867:29942\",\"00000000FD6374F6\",\"卡片驗證\",\"2079-12-31\",0,255,255,0"));
+    }
+
+    #[test]
+    fn build_reboot_packet() {
+        // A6 FD: 7E 05 01 A6 FD A5 49
+        assert_eq!(
+            build_short(1, CMD_SYSTEM, &[SYS_REBOOT]),
+            vec![0x7E, 0x05, 0x01, 0xA6, 0xFD, 0xA5, 0x49]
+        );
+    }
+
+    #[test]
+    fn build_large_face_read_vector() {
+        // PDF 2.29.17：addr 0x378, offset 0, 200 bytes
+        let data = [0x33, 0x00, 0x00, 0x03, 0x78, 0x00, 0x00, 0x00, 0xC8];
+        assert_eq!(
+            build_large(1, 0x8F, &data),
+            vec![
+                0xFF, 0x00, 0x5A, 0xA5, 0x00, 0x0D, 0x01, 0x8F, 0x33, 0x00, 0x00, 0x03, 0x78,
+                0x00, 0x00, 0x00, 0xC8, 0xF1, 0xF7
+            ]
+        );
     }
 
     #[test]

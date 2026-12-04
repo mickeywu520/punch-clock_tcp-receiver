@@ -116,8 +116,14 @@ cargo test
 |---|---|
 | `soyal_proto.py` | SOYAL 標準封包組裝/解析（0x7E 短封包、FF 00 5A A5 長封包、XOR/SUM、TCP 串流切包） |
 | `punch_admin.py` | CLI：通訊測試、新增／讀取／刪除人員與卡片、讀取事件記錄 |
-| `mock_device.py` | 假打卡機（沒有實機時可離線驗證整條路徑） |
+| `mock_device.py` | 假打卡機（含 8FH 人臉模板；沒有實機時可離線驗證整條路徑） |
 | `raw_probe.py` | 原始位元組探測（釐清某個 Port 到底吃哪種格式） |
+
+另有 Rust 測試工具 `src/bin/face_copy.rs` → `face_copy.exe`（人臉讀寫驗證，免 Python）：
+
+```bash
+cargo build --release --bin face_copy
+```
 
 ### 1) 離線自我測試（不需連線）
 
@@ -187,6 +193,98 @@ python tools/punch_admin.py del-user --host 192.168.1.127 --port 1621 \
 - 更新時若清空姓名，卡鐘上的舊姓名不會被清除（2EH 不接受空字串）。
 - 刪除後位址可重用；人臉已一併清除，新人員不會繼承舊人臉。
 - **實機測試（2026-12-04）**：新增、更新、刪除（含人臉清除）已於補習班電腦遠端測試通過。
+
+### 7) 人臉同步模擬器（無實機）
+
+`mock_device.py` 已支援 8FH `0x31`～`0x34`，人臉存在記憶體；可用兩個實例模擬 A/B 兩台卡鐘：
+
+```powershell
+# A、B 兩台模擬器
+python tools/mock_device.py --port 1621
+python tools/mock_device.py --port 1622
+
+# 產生一張 784-byte 測試模板並寫到 A 的位址 5
+python -c "open('face.bin','wb').write(bytes(range(256))*3 + bytes(16))"
+target\release\face_copy.exe write --host 127.0.0.1 --port 1621 --addr 5 --in face.bin --yes
+
+# A 讀 → B 寫 → B 讀回比對
+target\release\face_copy.exe roundtrip --src-host 127.0.0.1 --src-port 1621 --src-addr 5 `
+    --dst-host 127.0.0.1 --dst-port 1622 --dst-addr 6 --yes
+```
+
+- 可驗證：封包格式、200-byte 分片、500ms 間隔、ACK、先刪再寫、讀回一致、跨實例複製。
+- 不可驗證：真實感測器與辨識、模板是否綁機器、韌體差異；這些仍要實機確認。
+- 模擬器資料只在記憶體，重啟即清空。
+
+### 8) 雲端人員／人臉同步（clock-cloud-service）
+
+設定頁新增「卡鐘雲端服務」：
+
+| 欄位 | 範例 |
+|---|---|
+| Endpoint | `https://api.hsedu.com.tw/clock` |
+| API Key | 與服務 `.env` 的 `PUNCH_SYNC_API_KEY` 相同 |
+| Agent ID | `nangong-01`、`zhonghe-01` |
+
+人員管理頁新增兩個按鈕：
+
+- **上傳卡鐘**：讀 87H（卡號）＋2EH（姓名）＋8FH（人臉）→ `POST /api/v1/agents/{agent_id}/people/batch`。
+- **同步卡鐘**：先上傳本地新增，再 `GET /roster`，按 `card_uid` 套用；**不刪除**。
+
+規則：
+
+- `card_uid` 是唯一鍵；姓名只用來判斷是否重寫 2EH。
+- 人臉以卡鐘上實際的 `face_sha256` 與服務比對；不同或本地沒有臉才重寫（不再信任 `sync_state.json` 的舊 hash）。
+- 位址以本機 87H 為準；新人才配空位，不會蓋掉不同卡號的人。
+- 全量人臉同步較慢（每人約 1.5 秒），建議先用少數人員測試。
+
+### 9) UI 操作更新（v0.0.9）
+
+- **重新整理清單**：每列顯示 `Face=true` / `Face=false`（會逐人探測 8FH，人數多時較慢）。
+- 清單按鈕由「載入」改為「**編輯**」。
+- **定時上傳**：設定頁新增 checkbox（預設不啟用）與間隔分鐘數；只上傳，不做下載同步。
+- **卡鐘重開機**：移到頁籤列「設定」右側（A6 FD），二次確認；卡鐘會離線約 30 秒。
+- 人員管理頁的長時間操作（新增、更新、刪除、匯入、重新整理、匯出、上傳、同步）期間，所有按鈕變灰並顯示「處理中…」。
+- 若人臉寫入中斷（例如只寫到 600/784），可先重開卡鐘，再刪除／重建該人員，避免殘缺模板影響辨識。
+
+### 10) 今日問題與處理（2026-12-05）
+
+#### A. 手動新增卡號失敗（中和）
+
+- 輸入 `00000000ACBD12FT`，`T` 不是 HEX，解析失敗。
+- 舊版錯誤只寫在 `status_line`，人員管理頁看不到，所以「處理中…」消失後像沒反應。
+- v0.0.6：新增前先驗證卡號，錯誤立即顯示並寫入「寫入紀錄」。
+- 卡號只接受 `0-9`、`A-F`；也可用 `site:card` 十進位或從「最近刷卡」複製 UID。
+
+#### B. 中和同步後沒有人臉
+
+- v0.0.6 用 `sync_state.json` 的 hash 判斷是否跳過人臉；狀態檔跨機複製或過期時，明明卡鐘沒臉卻被跳過。
+- v0.0.7：改讀卡鐘上**實際人臉 hash**（8FH `0x33`），本地沒有或不一樣才重寫；不再信任狀態檔。
+- 中和 `0x31`（人臉計數）回 NACK、`0x21 = 4`；`0x21` 是**指紋**計數，不是人臉。
+- 判斷某人有沒有臉，改用 8FH `0x33` 第一段探測；不要依賴 per-address `0x31`。
+- 兩台 `info` 都是 `0xC3 (AR821EFv5)`、韌體 `0x46`；型號不是問題。
+
+#### C. 人臉寫到第四段 timeout（600/784）
+
+- 中和第一次寫入在最後 184 bytes 等不到 ACK；殘缺模板會卡住後續寫入。
+- 重開卡鐘（A6 FD）後，同一份模板可正常寫完 784/784，`read-back match: true`。
+- 測試工具可用 `--timeout 20`；若仍 timeout，先重開卡鐘再試。
+- 教訓：人臉寫入中斷後不要直接重試，先 reboot 清掉半寫入狀態。
+
+#### D. 雲端服務部署
+
+- log 出現 `upload received (stub)` 代表遠端還是舊 binary。
+- 必須先跑 `build_linux_binary.bat`，再跑 `gcp_deploy.bat`；順序顛倒會上傳舊檔。
+- 新版啟動 log 會有 `db=/data/clock.db`，且 `data/clock.db` 會出現。
+- SQLite 檔在容器內由 root 建立；主機備份需 `sudo` 或改用容器內的 `sqlite3`。
+
+#### E. UI 操作
+
+- 「重新整理清單」會逐人探測人臉，顯示 `Face=true/false`；人數多時較慢。
+- 「載入」改為「編輯」。
+- 設定頁新增「定時上傳」（預設關閉）與間隔分鐘。
+- 「卡鐘重開機」移到頁籤列「設定」右側。
+- 長時間操作期間所有按鈕變灰並顯示「處理中…」。
 
 **重要結論（校正先前假設）**
 

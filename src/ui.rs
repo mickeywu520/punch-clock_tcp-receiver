@@ -13,9 +13,11 @@ use std::collections::HashMap;
 use std::net::{Ipv4Addr, TcpStream};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use iced::widget::{button, column, pick_list, row, scrollable, text, text_editor, text_input};
+use iced::widget::{
+    button, checkbox, column, pick_list, row, scrollable, text, text_editor, text_input,
+};
 use iced::window;
 use iced::{Alignment, Element, Font, Length, Size, Subscription, Task, Theme};
 
@@ -145,6 +147,11 @@ pub struct InitialSettings {
     pub api_key: String,
     pub hr_endpoint: String,
     pub hr_api_key: String,
+    pub cloud_endpoint: String,
+    pub cloud_api_key: String,
+    pub cloud_agent_id: String,
+    pub cloud_auto_upload: bool,
+    pub cloud_auto_interval: String,
     pub status_line: String,
 }
 
@@ -186,6 +193,16 @@ pub enum Message {
     EditApiKey(String),
     EditHrEndpoint(String),
     EditHrApiKey(String),
+    EditCloudEndpoint(String),
+    EditCloudApiKey(String),
+    EditCloudAgentId(String),
+    ToggleAutoUpload(bool),
+    EditAutoInterval(String),
+    CloudUpload,
+    CloudSync,
+    CloudDone(Result<String, String>),
+    RebootClock,
+    RebootDone(Result<String, String>),
     Save,
     SaveResult(Result<(), String>),
     TestConnect,
@@ -216,7 +233,7 @@ pub enum Message {
     DeleteDone(u16, Result<String, String>),
     /// 重新整理已註冊人員清單。
     RefreshPeople,
-    PeopleLoaded(Result<Vec<punch_writer::ReadUser>, String>),
+    PeopleLoaded(Result<Vec<(punch_writer::ReadUser, bool)>, String>),
     /// 從清單載入第 N 筆到表單。
     LoadUser(usize),
     /// 清除選取，回到新增模式。
@@ -263,6 +280,12 @@ struct App {
     edit_api_key: String,
     edit_hr_endpoint: String,
     edit_hr_api_key: String,
+    edit_cloud_endpoint: String,
+    edit_cloud_api_key: String,
+    edit_cloud_agent_id: String,
+    auto_upload: bool,
+    edit_auto_interval: String,
+    last_auto_upload: Instant,
 
     status_line: String,
     test_status: Option<String>,
@@ -288,14 +311,16 @@ struct App {
     pending_export: Vec<punch_writer::ReadUser>,
     /// 同名提醒後等待二次確認：記住上次提示的卡號 UID HEX。
     pending_confirm: Option<String>,
-    /// 已回讀的人員清單（人員管理頁）。
-    known_users: Vec<punch_writer::ReadUser>,
+    /// 已回讀的人員清單（人員管理頁）：(人員, 是否有人臉)。
+    known_users: Vec<(punch_writer::ReadUser, bool)>,
     /// 目前載入要更新／刪除的人員。
     editing: Option<punch_writer::ReadUser>,
     /// 刪除二次確認（表單）。
     delete_armed: bool,
     /// 清單列刪除二次確認：記住已按第一次的位址。
     row_delete: Option<u16>,
+    /// 卡鐘重開機二次確認。
+    reboot_armed: bool,
 
     // 工作匣／單一視窗
     tray: Option<tray::TrayHandle>,
@@ -399,6 +424,12 @@ impl App {
             edit_api_key: flags.initial.api_key,
             edit_hr_endpoint: flags.initial.hr_endpoint,
             edit_hr_api_key: flags.initial.hr_api_key,
+            edit_cloud_endpoint: flags.initial.cloud_endpoint,
+            edit_cloud_api_key: flags.initial.cloud_api_key,
+            edit_cloud_agent_id: flags.initial.cloud_agent_id,
+            auto_upload: flags.initial.cloud_auto_upload,
+            edit_auto_interval: flags.initial.cloud_auto_interval,
+            last_auto_upload: Instant::now(),
             status_line: flags.initial.status_line,
             test_status: None,
             last_events: Vec::new(),
@@ -421,6 +452,7 @@ impl App {
             editing: None,
             delete_armed: false,
             row_delete: None,
+            reboot_armed: false,
             tray: None,
             window_id: None,
             force_quit: false,
@@ -455,6 +487,24 @@ impl App {
                 if !self.names_requested && !self.clock_ip.is_empty() {
                     self.names_requested = true;
                     task = task.chain(self.refresh_names_task());
+                }
+                if self.auto_upload && !self.people_busy {
+                    let interval = self
+                        .edit_auto_interval
+                        .trim()
+                        .parse::<u64>()
+                        .unwrap_or(60)
+                        .clamp(1, 1440);
+                    let ready = !self.edit_punch_clock_ip.trim().is_empty()
+                        && !self.edit_cloud_endpoint.trim().is_empty()
+                        && !self.edit_cloud_api_key.trim().is_empty()
+                        && !self.edit_cloud_agent_id.trim().is_empty();
+                    if ready
+                        && self.last_auto_upload.elapsed() >= Duration::from_secs(interval * 60)
+                    {
+                        self.last_auto_upload = Instant::now();
+                        task = task.chain(self.start_cloud(false));
+                    }
                 }
                 task
             }
@@ -542,6 +592,77 @@ impl App {
                 self.edit_hr_api_key = s;
                 Task::none()
             }
+            Message::EditCloudEndpoint(s) => {
+                self.edit_cloud_endpoint = s;
+                Task::none()
+            }
+            Message::EditCloudApiKey(s) => {
+                self.edit_cloud_api_key = s;
+                Task::none()
+            }
+            Message::EditCloudAgentId(s) => {
+                self.edit_cloud_agent_id = s;
+                Task::none()
+            }
+            Message::ToggleAutoUpload(v) => {
+                self.auto_upload = v;
+                self.last_auto_upload = Instant::now();
+                Task::none()
+            }
+            Message::EditAutoInterval(s) => {
+                self.edit_auto_interval = s;
+                Task::none()
+            }
+            Message::CloudUpload => self.start_cloud(false),
+            Message::CloudSync => self.start_cloud(true),
+            Message::CloudDone(res) => {
+                self.people_busy = false;
+                match res {
+                    Ok(msg) => {
+                        self.status_line = msg.clone();
+                        self.push_people_log(format!("✓ {msg}"));
+                    }
+                    Err(msg) => {
+                        self.status_line = format!("雲端操作失敗：{msg}");
+                        self.push_people_log(format!("✗ {msg}"));
+                    }
+                }
+                Task::none()
+            }
+            Message::RebootClock => {
+                if !self.reboot_armed {
+                    self.reboot_armed = true;
+                    self.status_line =
+                        "確定要重開卡鐘？再按一次「確認重開機」".to_string();
+                    return Task::none();
+                }
+                self.reboot_armed = false;
+                let ip = self.edit_punch_clock_ip.trim().to_string();
+                if ip.is_empty() {
+                    self.status_line = "錯誤：請先填寫卡鐘 IP".to_string();
+                    return Task::none();
+                }
+                let port = self.edit_port.trim().parse().unwrap_or(1621);
+                self.status_line = "正在送出重開機指令…".to_string();
+                let sync_tx = self.clock_sync_tx.clone();
+                Task::perform(
+                    async move { Self::reboot_via_worker(&sync_tx, &ip, port).await },
+                    Message::RebootDone,
+                )
+            }
+            Message::RebootDone(res) => {
+                match res {
+                    Ok(msg) => {
+                        self.status_line = msg.clone();
+                        self.push_people_log(format!("✓ {msg}"));
+                    }
+                    Err(msg) => {
+                        self.status_line = format!("重開機失敗：{msg}");
+                        self.push_people_log(format!("✗ 重開機失敗：{msg}"));
+                    }
+                }
+                Task::none()
+            }
             Message::Save => {
                 let cfg_path = self.cfg_path.clone();
                 let external = self.external.clone();
@@ -552,11 +673,28 @@ impl App {
                 let api_key = self.edit_api_key.trim().to_string();
                 let hr_endpoint = self.edit_hr_endpoint.trim().to_string();
                 let hr_api_key = self.edit_hr_api_key.trim().to_string();
+                let cloud_endpoint = self.edit_cloud_endpoint.trim().to_string();
+                let cloud_api_key = self.edit_cloud_api_key.trim().to_string();
+                let cloud_agent_id = self.edit_cloud_agent_id.trim().to_string();
+                let auto_upload = self.auto_upload;
+                let auto_interval = self.edit_auto_interval.trim().to_string();
                 Task::perform(
                     async move {
                         save_config(
-                            external, cfg_path, punch_ip, port, classroom, endpoint, api_key,
-                            hr_endpoint, hr_api_key,
+                            external,
+                            cfg_path,
+                            punch_ip,
+                            port,
+                            classroom,
+                            endpoint,
+                            api_key,
+                            hr_endpoint,
+                            hr_api_key,
+                            cloud_endpoint,
+                            cloud_api_key,
+                            cloud_agent_id,
+                            auto_upload,
+                            auto_interval,
                         )
                         .await
                     },
@@ -618,6 +756,7 @@ impl App {
                 self.tab = tab;
                 self.delete_armed = false;
                 self.row_delete = None;
+                self.reboot_armed = false;
                 Task::none()
             }
             // -- 人員管理 --
@@ -658,6 +797,12 @@ impl App {
                 let card = self.edit_card.trim().to_string();
                 if card.is_empty() {
                     self.status_line = "錯誤：請填卡片號".to_string();
+                    self.push_people_log("✗ 請填卡片號".to_string());
+                    return Task::none();
+                }
+                if let Err(msg) = punch_writer::card_spec_to_uid_bytes(&card) {
+                    self.status_line = format!("錯誤：{msg}");
+                    self.push_people_log(format!("✗ {msg}"));
                     return Task::none();
                 }
                 let addr = match self.addr_from_edit() {
@@ -704,6 +849,12 @@ impl App {
                 let card = self.edit_card.trim().to_string();
                 if card.is_empty() {
                     self.status_line = "錯誤：請填卡片號".to_string();
+                    self.push_people_log("✗ 請填卡片號".to_string());
+                    return Task::none();
+                }
+                if let Err(msg) = punch_writer::card_spec_to_uid_bytes(&card) {
+                    self.status_line = format!("錯誤：{msg}");
+                    self.push_people_log(format!("✗ {msg}"));
                     return Task::none();
                 }
                 let entry = punch_writer::PersonEntry {
@@ -734,6 +885,7 @@ impl App {
                     Err(msg) => {
                         self.people_busy = false;
                         self.status_line = format!("讀取卡鐘人員失敗：{msg}");
+                        self.push_people_log(format!("✗ 讀取卡鐘人員失敗：{msg}"));
                         return Task::none();
                     }
                 };
@@ -742,6 +894,7 @@ impl App {
                     Err(msg) => {
                         self.people_busy = false;
                         self.status_line = format!("錯誤：{msg}");
+                        self.push_people_log(format!("✗ {msg}"));
                         return Task::none();
                     }
                 };
@@ -750,11 +903,13 @@ impl App {
                     let same_slot = is_update && entry.addr == Some(u.addr);
                     if !same_slot {
                         self.people_busy = false;
-                        self.status_line = format!(
+                        let msg = format!(
                             "已阻擋：卡號已存在於位址 {}（{}）。請先刪除舊人員，或改用其他卡號。",
                             u.addr,
                             u.name.as_deref().unwrap_or("無姓名")
                         );
+                        self.status_line = msg.clone();
+                        self.push_people_log(format!("✗ {msg}"));
                         return Task::none();
                     }
                 }
@@ -771,10 +926,12 @@ impl App {
                         {
                             self.pending_confirm = Some(uid_hex);
                             self.people_busy = false;
-                            self.status_line = format!(
+                            let msg = format!(
                                 "提醒：姓名「{n}」已存在於位址 {}。確定要新增同名人員嗎？再按一次「新增」確認。",
                                 u.addr
                             );
+                            self.status_line = msg.clone();
+                            self.push_people_log(format!("⚠ {msg}"));
                             return Task::none();
                         }
                     }
@@ -799,7 +956,11 @@ impl App {
                 self.delete_armed = false;
                 if let Ok(outcomes) = &res {
                     for o in outcomes.iter().filter(|o| o.ok) {
-                        if let Some(u) = self.known_users.iter_mut().find(|u| u.addr == o.addr) {
+                        if let Some((u, _)) = self
+                            .known_users
+                            .iter_mut()
+                            .find(|(u, _)| u.addr == o.addr)
+                        {
                             u.uid_hex = o.uid_hex.clone();
                             u.name = o.name.clone();
                             u.mode = self.access_mode;
@@ -873,7 +1034,7 @@ impl App {
                 self.people_busy = false;
                 match res {
                     Ok(msg) => {
-                        self.known_users.retain(|u| u.addr != addr);
+                        self.known_users.retain(|(u, _)| u.addr != addr);
                         if self.editing.as_ref().map(|u| u.addr) == Some(addr) {
                             self.editing = None;
                         }
@@ -898,7 +1059,9 @@ impl App {
                 self.status_line = format!("正在從卡鐘回讀已註冊人員（{ip}:{port}）…");
                 let sync_tx = self.clock_sync_tx.clone();
                 Task::perform(
-                    async move { Self::read_via_worker(&sync_tx, &ip, port).await },
+                    async move {
+                        Self::read_people_with_faces_via_worker(&sync_tx, &ip, port).await
+                    },
                     Message::PeopleLoaded,
                 )
             }
@@ -918,7 +1081,7 @@ impl App {
                 Task::none()
             }
             Message::LoadUser(i) => {
-                if let Some(u) = self.known_users.get(i).cloned() {
+                if let Some((u, _)) = self.known_users.get(i).cloned() {
                     self.edit_card = u.uid_hex.clone();
                     self.edit_name = u.name.clone().unwrap_or_default();
                     self.edit_addr = u.addr.to_string();
@@ -1015,7 +1178,6 @@ impl App {
                     return Task::none();
                 }
                 self.pending_export = users;
-                self.known_users = self.pending_export.clone();
                 Task::perform(
                     async move {
                         rfd::AsyncFileDialog::new()
@@ -1200,6 +1362,52 @@ async fn write_via_worker(
         .map_err(|_| "同步 worker 未回應寫入結果".to_string())?
 }
 
+/// 重開卡鐘委託給 clock-sync worker（先釋放 session）。
+async fn reboot_via_worker(
+    sync_tx: &tokio::sync::mpsc::UnboundedSender<crate::ua::ClockSyncCmd>,
+    ip: &str,
+    port: u16,
+) -> Result<String, String> {
+    let (reply, rx) = tokio::sync::oneshot::channel();
+    sync_tx
+        .send(crate::ua::ClockSyncCmd::Reboot {
+            ip: ip.to_string(),
+            port,
+            reply,
+        })
+        .map_err(|_| "同步 worker 已結束".to_string())?;
+    tokio::time::timeout(Duration::from_secs(30), rx)
+        .await
+        .map_err(|_| "等待卡鐘重開機回應逾時（30 秒）".to_string())?
+        .map_err(|_| "同步 worker 未回應".to_string())?
+}
+
+/// 雲端上傳／同步委託給 clock-sync worker（先釋放 session）。
+async fn cloud_via_worker(
+    sync_tx: &tokio::sync::mpsc::UnboundedSender<crate::ua::ClockSyncCmd>,
+    ip: String,
+    port: u16,
+    cfg: crate::config::CloudConfig,
+    classroom: String,
+    sync: bool,
+) -> Result<String, String> {
+    let (reply, rx) = tokio::sync::oneshot::channel();
+    sync_tx
+        .send(crate::ua::ClockSyncCmd::CloudRun {
+            ip,
+            port,
+            cfg,
+            classroom,
+            sync,
+            reply,
+        })
+        .map_err(|_| "同步 worker 已結束".to_string())?;
+    tokio::time::timeout(Duration::from_secs(3600), rx)
+        .await
+        .map_err(|_| "雲端同步逾時（3600 秒）".to_string())?
+        .map_err(|_| "同步 worker 未回應".to_string())?
+}
+
 /// 把刪除委託給 clock-sync worker（先釋放 session，避免撞單一 master 規則）。
 async fn delete_via_worker(
     sync_tx: &tokio::sync::mpsc::UnboundedSender<crate::ua::ClockSyncCmd>,
@@ -1220,6 +1428,28 @@ async fn delete_via_worker(
         .await
         .map_err(|_| "等待卡鐘刪除回應逾時（60 秒）".to_string())?
         .map_err(|_| "同步 worker 未回應刪除結果".to_string())?
+}
+
+/// 回讀人員＋人臉存在與否（先釋放 session）。
+async fn read_people_with_faces_via_worker(
+    sync_tx: &tokio::sync::mpsc::UnboundedSender<crate::ua::ClockSyncCmd>,
+    ip: &str,
+    port: u16,
+) -> Result<Vec<(punch_writer::ReadUser, bool)>, String> {
+    let (reply, rx) = tokio::sync::oneshot::channel();
+    sync_tx
+        .send(crate::ua::ClockSyncCmd::ReadPeopleWithFaces {
+            ip: ip.to_string(),
+            port,
+            start: 1,
+            end: 0x800,
+            reply,
+        })
+        .map_err(|_| "同步 worker 已結束".to_string())?;
+    tokio::time::timeout(Duration::from_secs(600), rx)
+        .await
+        .map_err(|_| "等待人員／人臉回讀逾時（600 秒）".to_string())?
+        .map_err(|_| "同步 worker 未回應".to_string())?
 }
 
 /// 把全範圍回讀委託給 clock-sync worker（同樣先釋放 session，避免撞單一 master 規則）。
@@ -1257,6 +1487,48 @@ async fn read_via_worker(
         }
     }
 
+    fn start_cloud(&mut self, sync: bool) -> Task<Message> {
+        if self.people_busy {
+            return Task::none();
+        }
+        let ip = self.edit_punch_clock_ip.trim().to_string();
+        if ip.is_empty() {
+            self.status_line = "錯誤：請先在「設定」填寫卡鐘 IP".to_string();
+            return Task::none();
+        }
+        let port = self.edit_port.trim().parse().unwrap_or(1621);
+        let endpoint = self.edit_cloud_endpoint.trim().to_string();
+        let key = self.edit_cloud_api_key.trim().to_string();
+        let agent_id = self.edit_cloud_agent_id.trim().to_string();
+        if endpoint.is_empty() || key.is_empty() || agent_id.is_empty() {
+            self.status_line =
+                "錯誤：請先在「設定」填寫卡鐘服務 Endpoint／API Key／Agent ID".to_string();
+            return Task::none();
+        }
+        let cfg = crate::config::CloudConfig {
+            endpoint_url: Some(endpoint),
+            api_key: Some(key),
+            agent_id,
+            timeout_secs: 300,
+            auto_upload: false,
+            interval_minutes: 60,
+        };
+        let classroom = self.edit_classroom.trim().to_string();
+        self.people_busy = true;
+        self.status_line = if sync {
+            "正在同步卡鐘（上傳＋下載＋套用）…".to_string()
+        } else {
+            "正在上傳卡鐘人員與人臉…".to_string()
+        };
+        let sync_tx = self.clock_sync_tx.clone();
+        Task::perform(
+            async move {
+                Self::cloud_via_worker(&sync_tx, ip, port, cfg, classroom, sync).await
+            },
+            Message::CloudDone,
+        )
+    }
+
     fn subscription(&self) -> Subscription<Message> {
         let tick = iced::time::every(Duration::from_millis(300)).map(|_| Message::Tick);
         let win_events = window::events().map(|(id, ev)| Message::WindowEvent((id, ev)));
@@ -1281,6 +1553,15 @@ async fn read_via_worker(
             self.tab_button("監控", Tab::Monitor),
             self.tab_button("人員管理", Tab::People),
             self.tab_button("設定", Tab::Settings),
+            text("").width(Length::Fill),
+            self.action_button(
+                if self.reboot_armed {
+                    "確認重開機"
+                } else {
+                    "卡鐘重開機"
+                },
+                Message::RebootClock,
+            ),
         ]
         .spacing(8);
 
@@ -1303,6 +1584,19 @@ async fn read_via_worker(
             btn.style(button::primary).into()
         } else {
             btn.style(button::secondary).into()
+        }
+    }
+
+    /// 人員管理頁的按鈕：處理中時不綁 on_press，自動變灰。
+    fn action_button(
+        &self,
+        label: &'static str,
+        msg: Message,
+    ) -> Element<'_, Message, Theme, iced::Renderer> {
+        if self.people_busy {
+            button(label).into()
+        } else {
+            button(label).on_press(msg).into()
         }
     }
 
@@ -1415,38 +1709,41 @@ async fn read_via_worker(
             ]
             .spacing(8),
             row![
-                button("新增人員").on_press(Message::AddPerson),
+                self.action_button("新增人員", Message::AddPerson),
                 if self.editing.is_some() {
-                    button("更新人員").on_press(Message::UpdatePerson)
+                    self.action_button("更新人員", Message::UpdatePerson)
                 } else {
-                    button("更新人員")
+                    button("更新人員").into()
                 },
                 if self.editing.is_some() {
-                    button(if self.delete_armed {
-                        "確認刪除"
-                    } else {
-                        "刪除人員"
-                    })
-                    .on_press(Message::DeletePerson)
+                    self.action_button(
+                        if self.delete_armed {
+                            "確認刪除"
+                        } else {
+                            "刪除人員"
+                        },
+                        Message::DeletePerson,
+                    )
                 } else {
-                    button("刪除人員")
+                    button("刪除人員").into()
                 },
                 if self.editing.is_some() {
-                    button("清除選取").on_press(Message::NewPerson)
+                    self.action_button("清除選取", Message::NewPerson)
                 } else {
-                    button("清除選取")
-                },
-                if self.people_busy {
-                    text("處理中…").size(13)
-                } else {
-                    text("").size(13)
+                    button("清除選取").into()
                 },
             ]
             .spacing(8),
             row![
-                button("匯入 CSV（批次新增）").on_press(Message::ImportCsv),
-                button("重新整理清單").on_press(Message::RefreshPeople),
-                button("匯出 CSV").on_press(Message::ExportUsers),
+                self.action_button("匯入 CSV（批次新增）", Message::ImportCsv),
+                self.action_button("重新整理清單", Message::RefreshPeople),
+                self.action_button("匯出 CSV", Message::ExportUsers),
+            ]
+            .spacing(8),
+            row![
+                self.action_button("上傳卡鐘", Message::CloudUpload),
+                self.action_button("同步卡鐘", Message::CloudSync),
+                text("雲端人員＋人臉").size(12),
             ]
             .spacing(8),
             text("批次匯入格式：每行 ─ 卡號,姓名（姓名可省略）；卡號為 `site:card` 或 16碼 HEX；檔案支援 UTF-8 / Big5")
@@ -1456,7 +1753,7 @@ async fn read_via_worker(
 
         let list = self.known_users.iter().enumerate().fold(
             column![].spacing(2),
-            |col, (i, u)| {
+            |col, (i, (u, has_face))| {
                 col.push(
                     row![
                         text(format!("{:>4}", u.addr)).size(13),
@@ -1465,13 +1762,16 @@ async fn read_via_worker(
                             .width(Length::Fixed(110.0)),
                         text(u.uid_hex.as_str()).size(13),
                         text(u.mode.label()).size(12),
-                        button("載入").on_press(Message::LoadUser(i)),
-                        button(if self.row_delete == Some(u.addr) {
-                            "確認刪除"
-                        } else {
-                            "刪除"
-                        })
-                        .on_press(Message::DeleteRow(u.addr)),
+                        text(if *has_face { "Face=true" } else { "Face=false" }).size(12),
+                        self.action_button("編輯", Message::LoadUser(i)),
+                        self.action_button(
+                            if self.row_delete == Some(u.addr) {
+                                "確認刪除"
+                            } else {
+                                "刪除"
+                            },
+                            Message::DeleteRow(u.addr),
+                        ),
                     ]
                     .spacing(8),
                 )
@@ -1514,7 +1814,19 @@ async fn read_via_worker(
         )
         .height(Length::Fill);
 
-        column![form, list_area, log_area].spacing(12).into()
+        column![
+            text(&self.status_line).size(13),
+            if self.people_busy {
+                text("處理中…").size(16)
+            } else {
+                text("")
+            },
+            form,
+            list_area,
+            log_area
+        ]
+        .spacing(12)
+        .into()
     }
 
     /// 設定頁：卡鐘與兩套後台設定
@@ -1575,13 +1887,44 @@ async fn read_via_worker(
                     .on_input(Message::EditHrApiKey),
             ]
             .spacing(8),
+            text("卡鐘雲端服務（人員／人臉同步）").size(18),
+            row![
+                text("Endpoint "),
+                text_input("https://api.hsedu.com.tw/clock", &self.edit_cloud_endpoint)
+                    .on_input(Message::EditCloudEndpoint)
+                    .width(Length::Fill),
+            ]
+            .spacing(8),
+            row![
+                text("API Key   "),
+                text_input("X-Api-Key 的值", &self.edit_cloud_api_key)
+                    .on_input(Message::EditCloudApiKey),
+            ]
+            .spacing(8),
+            row![
+                text("Agent ID  "),
+                text_input("例：nangong-01", &self.edit_cloud_agent_id)
+                    .on_input(Message::EditCloudAgentId)
+                    .width(Length::Fixed(200.0)),
+            ]
+            .spacing(8),
+            row![
+                checkbox(self.auto_upload).on_toggle(Message::ToggleAutoUpload),
+                text("定時上傳"),
+                text("每"),
+                text_input("60", &self.edit_auto_interval)
+                    .on_input(Message::EditAutoInterval)
+                    .width(Length::Fixed(80.0)),
+                text("分鐘（預設不啟用）"),
+            ]
+            .spacing(8),
             button("儲存設定（寫入 config.json）").on_press(Message::Save),
         ]
         .spacing(8);
 
         column![
             text(&self.status_line).size(14),
-            settings,
+            scrollable(settings).height(Length::Fill),
             text("在「人員管理」新增的人員是直接寫入卡鐘（84H 新增 + 2EH 姓名）。")
                 .size(12),
         ]
@@ -1613,6 +1956,11 @@ async fn save_config(
     api_key: String,
     hr_endpoint: String,
     hr_api_key: String,
+    cloud_endpoint: String,
+    cloud_api_key: String,
+    cloud_agent_id: String,
+    auto_upload: bool,
+    auto_interval: String,
 ) -> Result<(), String> {
     let mut cfg = external.write().await;
 
@@ -1647,6 +1995,23 @@ async fn save_config(
         Some(hr_api_key.clone())
     };
     cfg.hr.api_key_header = Some("X-Api-Key".to_string());
+    cfg.cloud.endpoint_url = if cloud_endpoint.is_empty() {
+        None
+    } else {
+        Some(cloud_endpoint)
+    };
+    cfg.cloud.api_key = if cloud_api_key.is_empty() {
+        None
+    } else {
+        Some(cloud_api_key)
+    };
+    if !cloud_agent_id.is_empty() {
+        cfg.cloud.agent_id = cloud_agent_id;
+    }
+    cfg.cloud.auto_upload = auto_upload;
+    if let Ok(v) = auto_interval.parse::<u64>() {
+        cfg.cloud.interval_minutes = v.clamp(1, 1440);
+    }
     drop(cfg);
 
     // persist to disk

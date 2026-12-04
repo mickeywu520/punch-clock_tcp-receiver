@@ -1,12 +1,13 @@
 [package]
 name = "punch-clock-tcp-receiver"
-version = "0.0.4"
+version = "0.0.9"
 edition = "2021"
 description = "SOYAL AR837EF punch clock TCP receiver that parses active-message events and forwards normalized JSON to GCP"
 license = "MIT"
 
 [dependencies]
 anyhow = "1"
+base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
 encoding_rs = "0.8"
 iced = { version = "0.14", features = ["tokio"] }
@@ -16,6 +17,7 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 rfd = "0.15"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 thiserror = "1"
 tray-icon = "0.19"
 windows-sys = { version = "0.59", features = [

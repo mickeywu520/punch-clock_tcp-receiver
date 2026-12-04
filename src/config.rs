@@ -189,6 +189,33 @@ impl Default for GcpConfig {
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
+pub struct CloudConfig {
+    /// 例如 https://api.hsedu.com.tw/clock
+    pub endpoint_url: Option<String>,
+    pub api_key: Option<String>,
+    /// 例如 nangong-01
+    pub agent_id: String,
+    pub timeout_secs: u64,
+    /// 定時上傳（預設不啟用）
+    pub auto_upload: bool,
+    pub interval_minutes: u64,
+}
+
+impl Default for CloudConfig {
+    fn default() -> Self {
+        Self {
+            endpoint_url: None,
+            api_key: None,
+            agent_id: "clock-01".to_string(),
+            timeout_secs: 120,
+            auto_upload: false,
+            interval_minutes: 60,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
 pub struct Config {
     pub listen: ListenConfig,
     pub ui: UiConfig,
@@ -204,6 +231,8 @@ pub struct Config {
     pub hr: GcpConfig,
     pub clock_sync: ClockSyncConfig,
     pub event_pull: EventPullConfig,
+    /// 卡鐘雲端服務（人員／人臉同步）
+    pub cloud: CloudConfig,
 }
 
 impl Default for Config {
@@ -222,6 +251,7 @@ impl Default for Config {
             hr: GcpConfig::default(),
             clock_sync: ClockSyncConfig::default(),
             event_pull: EventPullConfig::default(),
+            cloud: CloudConfig::default(),
         }
     }
 }
@@ -295,6 +325,15 @@ fn apply_env_overrides(cfg: &mut Config) {
     }
     if let Some(v) = env_string("PUNCH_EVENT_PULL_ENABLED") {
         cfg.event_pull.enabled = !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no");
+    }
+    if let Some(url) = env_string("PUNCH_CLOUD_URL") {
+        cfg.cloud.endpoint_url = Some(url);
+    }
+    if let Some(k) = env_string("PUNCH_CLOUD_API_KEY") {
+        cfg.cloud.api_key = Some(k);
+    }
+    if let Some(id) = env_string("PUNCH_CLOUD_AGENT_ID") {
+        cfg.cloud.agent_id = id;
     }
 }
 

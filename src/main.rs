@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 
+mod cloud;
 mod config;
 mod dedup;
 mod forwarder;
@@ -144,6 +145,11 @@ fn main() -> anyhow::Result<()> {
                         api_key: g.gcp.api_key_value.clone().unwrap_or_default(),
                         hr_endpoint: g.hr.endpoint_url.clone().unwrap_or_default(),
                         hr_api_key: g.hr.api_key_value.clone().unwrap_or_default(),
+                        cloud_endpoint: g.cloud.endpoint_url.clone().unwrap_or_default(),
+                        cloud_api_key: g.cloud.api_key.clone().unwrap_or_default(),
+                        cloud_agent_id: g.cloud.agent_id.clone(),
+                        cloud_auto_upload: g.cloud.auto_upload,
+                        cloud_auto_interval: g.cloud.interval_minutes.to_string(),
                         status_line: format!(
                             "就緒。本機監聽 {}:{}，GCP {}、人資 {}。",
                             g.listen.bind,
