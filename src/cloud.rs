@@ -30,7 +30,8 @@ struct UploadPerson {
 
 #[derive(Serialize)]
 struct UploadBody {
-    agent_id: String,
+    /// true＝以卡鐘為準，覆蓋雲端既有姓名／人臉。sync 與定時上傳固定 false。
+    force: bool,
     classroom: String,
     people: Vec<UploadPerson>,
 }
@@ -91,7 +92,8 @@ pub struct ApplySummary {
     pub added: usize,
     pub name_updates: usize,
     pub face_updates: usize,
-    pub failed: usize,
+    /// 逐筆失敗明細（位址／卡號／姓名／原因），供 UI 寫入紀錄顯示。
+    pub failures: Vec<String>,
 }
 
 fn endpoint(cfg: &CloudConfig, suffix: &str) -> Result<String, String> {
@@ -119,12 +121,48 @@ fn client(cfg: &CloudConfig) -> Result<reqwest::Client, String> {
         .map_err(|e| e.to_string())
 }
 
+/// 人臉寫入常見「最後一段逾時」；重開連線整筆重做一次（實測第二次常成功）。
+async fn write_face_with_retry(ip: &str, port: u16, addr: u16, blob: &[u8]) -> Result<(), String> {
+    match punch_writer::write_face(ip, port, 1, addr, blob).await {
+        Ok(()) => Ok(()),
+        Err(first) => {
+            punch_writer::diag(&format!(
+                "face retry addr={addr} after failure: {first}"
+            ));
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            punch_writer::write_face(ip, port, 1, addr, blob)
+                .await
+                .map_err(|e| format!("{e}（首次：{first}）"))
+        }
+    }
+}
+
 /// 讀取卡鐘全部人員（87H + 2EH）與人臉（8FH 0x33）。
 pub async fn snapshot(ip: &str, port: u16) -> Result<Vec<SnapshotUser>, String> {
-    let users = punch_writer::read_users(ip, port, 1, 1, 0x800).await?;
+    let mut users = punch_writer::read_users(ip, port, 1, 1, 0x800).await?;
+    if users.is_empty() {
+        // 87H 第一包被 NACK 時 read_users 會回空清單（卡鐘忙線），重試一次，
+        // 避免把「卡鐘忙」誤判成「卡鐘沒人」而整批重加。
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        users = punch_writer::read_users(ip, port, 1, 1, 0x800).await?;
+        punch_writer::diag(&format!(
+            "snapshot retry after empty: users={}",
+            users.len()
+        ));
+    }
+    punch_writer::diag(&format!("snapshot start ip={ip}:{port} users={}", users.len()));
     let mut out = Vec::with_capacity(users.len());
     for u in users {
-        let face = punch_writer::read_face(ip, port, 1, u.addr).await.ok();
+        let face = match punch_writer::read_face(ip, port, 1, u.addr).await {
+            Ok(f) => Some(f),
+            Err(e) => {
+                punch_writer::diag(&format!(
+                    "snapshot {} addr={} face unavailable: {e}",
+                    u.uid_hex, u.addr
+                ));
+                None
+            }
+        };
         let face_sha256 = face
             .as_ref()
             .map(|b| format!("{:x}", Sha256::digest(b)));
@@ -143,6 +181,7 @@ pub async fn upload(
     cfg: &CloudConfig,
     classroom: &str,
     users: &[SnapshotUser],
+    force: bool,
 ) -> Result<Vec<UploadResult>, String> {
     let url = endpoint(cfg, &format!("/api/v1/agents/{}/people/batch", cfg.agent_id))?;
     let key = api_key(cfg)?;
@@ -156,7 +195,7 @@ pub async fn upload(
         })
         .collect();
     let body = UploadBody {
-        agent_id: cfg.agent_id.clone(),
+        force,
         classroom: classroom.to_string(),
         people,
     };
@@ -250,6 +289,7 @@ pub async fn apply(
     let mut summary = ApplySummary::default();
 
     if !new_entries.is_empty() {
+        let new_cards: Vec<String> = new_entries.iter().map(|e| e.card_spec.clone()).collect();
         match punch_writer::add_people(ip, port, 1, new_entries).await {
             Ok(outcomes) => {
                 for o in outcomes {
@@ -257,49 +297,61 @@ pub async fn apply(
                         summary.added += 1;
                         local.insert(o.uid_hex.clone(), (o.addr, o.name.clone(), None));
                     } else {
-                        summary.failed += 1;
+                        summary
+                            .failures
+                            .push(format!("新增 {} 失敗：{}", o.uid_hex, o.detail));
                     }
                 }
             }
-            Err(_) => summary.failed += 1,
+            Err(e) => {
+                for c in new_cards {
+                    summary.failures.push(format!("新增 {c} 失敗：{e}"));
+                }
+            }
         }
     }
 
     for (addr, name) in name_updates {
         match punch_writer::write_alias(ip, port, 1, addr, &name).await {
             Ok(()) => summary.name_updates += 1,
-            Err(_) => summary.failed += 1,
+            Err(e) => summary
+                .failures
+                .push(format!("位址 {addr} 改名為「{name}」失敗：{e}")),
         }
     }
 
     for (card, addr, b64, hash) in face_updates {
         match STANDARD.decode(&b64) {
-            Ok(blob) => match punch_writer::write_face(ip, port, 1, addr, &blob).await {
+            Ok(blob) => match write_face_with_retry(ip, port, addr, &blob).await {
                 Ok(()) => {
                     summary.face_updates += 1;
                     if let Some(h) = hash {
                         state.people.insert(card, h);
                     }
                 }
-                Err(_) => summary.failed += 1,
+                Err(e) => summary.failures.push(format!("{card} 人臉寫入失敗：{e}")),
             },
-            Err(_) => summary.failed += 1,
+            Err(e) => summary
+                .failures
+                .push(format!("{card} 人臉 base64 解碼失敗：{e}")),
         }
     }
 
     for (card, b64, hash) in new_faces {
         if let Some((addr, _, _)) = local.get(&card).cloned() {
             match STANDARD.decode(&b64) {
-                Ok(blob) => match punch_writer::write_face(ip, port, 1, addr, &blob).await {
+                Ok(blob) => match write_face_with_retry(ip, port, addr, &blob).await {
                     Ok(()) => {
                         summary.face_updates += 1;
                         if let Some(h) = hash {
                             state.people.insert(card, h);
                         }
                     }
-                    Err(_) => summary.failed += 1,
+                    Err(e) => summary.failures.push(format!("{card} 人臉寫入失敗：{e}")),
                 },
-                Err(_) => summary.failed += 1,
+                Err(e) => summary
+                    .failures
+                    .push(format!("{card} 人臉 base64 解碼失敗：{e}")),
             }
         }
     }
@@ -312,9 +364,10 @@ pub async fn upload_only(
     port: u16,
     cfg: &CloudConfig,
     classroom: &str,
+    force: bool,
 ) -> Result<String, String> {
     let users = snapshot(ip, port).await?;
-    let results = upload(cfg, classroom, &users).await?;
+    let results = upload(cfg, classroom, &users, force).await?;
     let mut state = SyncState::load();
     for r in &results {
         if let Some(h) = &r.face_sha256 {
@@ -338,7 +391,8 @@ pub async fn sync(
     classroom: &str,
 ) -> Result<String, String> {
     let users = snapshot(ip, port).await?;
-    let uploads = upload(cfg, classroom, &users).await?;
+    // 同步固定 force=false：卡鐘是舊資料，絕不覆蓋雲端既有姓名／人臉。
+    let uploads = upload(cfg, classroom, &users, false).await?;
     let mut state = SyncState::load();
     for r in &uploads {
         if let Some(h) = &r.face_sha256 {
@@ -350,7 +404,7 @@ pub async fn sync(
     let summary = apply(ip, port, &users, &roster, &mut state).await;
     state.save()?;
 
-    Ok(format!(
+    let mut msg = format!(
         "上傳 {} 人；下載 {} 人（版本 {}）；新增 {}、更新姓名 {}、更新人臉 {}、失敗 {}",
         users.len(),
         roster.people.len(),
@@ -358,6 +412,13 @@ pub async fn sync(
         summary.added,
         summary.name_updates,
         summary.face_updates,
-        summary.failed
-    ))
+        summary.failures.len()
+    );
+    if !summary.failures.is_empty() {
+        msg.push_str("\n失敗明細：");
+        for f in &summary.failures {
+            msg.push_str(&format!("\n  ✗ {f}"));
+        }
+    }
+    Ok(msg)
 }

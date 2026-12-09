@@ -16,7 +16,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use iced::widget::{
-    button, checkbox, column, pick_list, row, scrollable, text, text_editor, text_input,
+    button, checkbox, column, container, opaque, pick_list, row, scrollable, stack, text,
+    text_editor, text_input,
 };
 use iced::window;
 use iced::{Alignment, Element, Font, Length, Size, Subscription, Task, Theme};
@@ -198,6 +199,7 @@ pub enum Message {
     EditCloudAgentId(String),
     ToggleAutoUpload(bool),
     EditAutoInterval(String),
+    ToggleForceUpload(bool),
     CloudUpload,
     CloudSync,
     CloudDone(Result<String, String>),
@@ -246,6 +248,8 @@ pub enum Message {
     ExportUsersResult(Result<Vec<punch_writer::ReadUser>, String>),
     ExportPathChosen(Option<PathBuf>),
     ExportDone(Result<(PathBuf, usize), String>),
+    /// 收集診斷資訊（設定摘要＋寫入紀錄＋人臉同步 log）成一個文字檔。
+    CollectDiag,
     // 從卡鐘回讀姓名（uid_hex → 姓名），供監控頁顯示
     RefreshNames,
     NamesLoaded(Result<Vec<punch_writer::ReadUser>, String>),
@@ -286,6 +290,8 @@ struct App {
     auto_upload: bool,
     edit_auto_interval: String,
     last_auto_upload: Instant,
+    /// 「上傳卡鐘」是否以卡鐘為準覆蓋雲端（只存本次 session，不寫 config）。
+    force_upload: bool,
 
     status_line: String,
     test_status: Option<String>,
@@ -430,6 +436,7 @@ impl App {
             auto_upload: flags.initial.cloud_auto_upload,
             edit_auto_interval: flags.initial.cloud_auto_interval,
             last_auto_upload: Instant::now(),
+            force_upload: false,
             status_line: flags.initial.status_line,
             test_status: None,
             last_events: Vec::new(),
@@ -503,7 +510,7 @@ impl App {
                         && self.last_auto_upload.elapsed() >= Duration::from_secs(interval * 60)
                     {
                         self.last_auto_upload = Instant::now();
-                        task = task.chain(self.start_cloud(false));
+                        task = task.chain(self.start_cloud(false, false));
                     }
                 }
                 task
@@ -613,12 +620,20 @@ impl App {
                 self.edit_auto_interval = s;
                 Task::none()
             }
-            Message::CloudUpload => self.start_cloud(false),
-            Message::CloudSync => self.start_cloud(true),
+            Message::ToggleForceUpload(v) => {
+                self.force_upload = v;
+                Task::none()
+            }
+            Message::CloudUpload => {
+                let force = self.force_upload;
+                self.start_cloud(false, force)
+            }
+            Message::CloudSync => self.start_cloud(true, false),
             Message::CloudDone(res) => {
                 self.people_busy = false;
                 match res {
                     Ok(msg) => {
+                        self.force_upload = false;
                         self.status_line = msg.clone();
                         self.push_people_log(format!("✓ {msg}"));
                     }
@@ -1228,6 +1243,19 @@ impl App {
                 self.push_people_log(line);
                 Task::none()
             }
+            Message::CollectDiag => {
+                match self.write_diag() {
+                    Ok(path) => {
+                        self.status_line = format!("已收集診斷：{}", path.display());
+                        self.push_people_log(format!("✓ 診斷檔：{}", path.display()));
+                    }
+                    Err(e) => {
+                        self.status_line = format!("收集診斷失敗：{e}");
+                        self.push_people_log(format!("✗ 收集診斷失敗：{e}"));
+                    }
+                }
+                Task::none()
+            }
             Message::RefreshNames => {
                 self.names_requested = true;
                 if self.edit_punch_clock_ip.trim().is_empty() {
@@ -1312,6 +1340,58 @@ impl App {
         self.people_log.truncate(300);
     }
 
+    /// 收集診斷成 `logs/diag_<時間>.txt`：設定摘要（金鑰遮蔽）＋寫入紀錄＋人臉同步 log。
+    fn write_diag(&self) -> Result<PathBuf, String> {
+        let dir = punch_writer::logs_dir();
+        std::fs::create_dir_all(&dir).map_err(|e| format!("建立 {:?} 失敗：{e}", dir))?;
+        let mask = |k: &str| {
+            if k.trim().is_empty() {
+                "（未設定）".to_string()
+            } else {
+                "****".to_string()
+            }
+        };
+        let mut s = String::new();
+        s.push_str(&format!(
+            "時間: {}\n",
+            chrono::Local::now().format("%Y-%m-%d %H:%M:%S")
+        ));
+        s.push_str(&format!("版本: {}\n", current_version()));
+        s.push_str(&format!(
+            "卡鐘: {}:{}\n",
+            self.edit_punch_clock_ip.trim(),
+            self.edit_port.trim()
+        ));
+        s.push_str(&format!("教室: {}\n", self.edit_classroom.trim()));
+        s.push_str(&format!("雲端 Endpoint: {}\n", self.edit_cloud_endpoint.trim()));
+        s.push_str(&format!("Agent ID: {}\n", self.edit_cloud_agent_id.trim()));
+        s.push_str(&format!("雲端 API Key: {}\n", mask(&self.edit_cloud_api_key)));
+        s.push_str(&format!("GCP Endpoint: {}\n", self.edit_endpoint.trim()));
+        s.push_str(&format!("GCP API Key: {}\n", mask(&self.edit_api_key)));
+        s.push_str("--- 寫入紀錄（最近 50 筆）---\n");
+        for line in self.people_log.iter().take(50) {
+            s.push_str(line);
+            s.push('\n');
+        }
+        s.push_str("--- face.log（最近 500 行）---\n");
+        match std::fs::read_to_string(dir.join("face.log")) {
+            Ok(text) => {
+                let lines: Vec<&str> = text.lines().collect();
+                for l in &lines[lines.len().saturating_sub(500)..] {
+                    s.push_str(l);
+                    s.push('\n');
+                }
+            }
+            Err(_) => s.push_str("（尚無 face.log）\n"),
+        }
+        let path = dir.join(format!(
+            "diag_{}.txt",
+            chrono::Local::now().format("%Y%m%d_%H%M%S")
+        ));
+        std::fs::write(&path, s).map_err(|e| format!("寫入 {:?} 失敗：{e}", path))?;
+        Ok(path)
+    }
+
     /// 以最新的 `last_events` 重建「最近刷卡」唯讀文字區內容。
     fn refresh_recent_text(&mut self) {
         let joined = self
@@ -1390,6 +1470,7 @@ async fn cloud_via_worker(
     cfg: crate::config::CloudConfig,
     classroom: String,
     sync: bool,
+    force: bool,
 ) -> Result<String, String> {
     let (reply, rx) = tokio::sync::oneshot::channel();
     sync_tx
@@ -1399,6 +1480,7 @@ async fn cloud_via_worker(
             cfg,
             classroom,
             sync,
+            force,
             reply,
         })
         .map_err(|_| "同步 worker 已結束".to_string())?;
@@ -1487,7 +1569,7 @@ async fn read_via_worker(
         }
     }
 
-    fn start_cloud(&mut self, sync: bool) -> Task<Message> {
+    fn start_cloud(&mut self, sync: bool, force_btn: bool) -> Task<Message> {
         if self.people_busy {
             return Task::none();
         }
@@ -1514,16 +1596,19 @@ async fn read_via_worker(
             interval_minutes: 60,
         };
         let classroom = self.edit_classroom.trim().to_string();
+        let force = !sync && force_btn;
         self.people_busy = true;
         self.status_line = if sync {
             "正在同步卡鐘（上傳＋下載＋套用）…".to_string()
+        } else if force {
+            "正在上傳卡鐘人員與人臉（以本機為準，覆蓋雲端）…".to_string()
         } else {
             "正在上傳卡鐘人員與人臉…".to_string()
         };
         let sync_tx = self.clock_sync_tx.clone();
         Task::perform(
             async move {
-                Self::cloud_via_worker(&sync_tx, ip, port, cfg, classroom, sync).await
+                Self::cloud_via_worker(&sync_tx, ip, port, cfg, classroom, sync, force).await
             },
             Message::CloudDone,
         )
@@ -1571,9 +1656,41 @@ async fn read_via_worker(
             Tab::Settings => self.settings_view(),
         };
 
-        column![header, tab_bar, content]
+        let base: Element<'_, Message, Theme, iced::Renderer> = column![header, tab_bar, content]
             .spacing(12)
             .padding(16)
+            .into();
+
+        if self.people_busy {
+            stack([base, opaque(self.busy_overlay())]).into()
+        } else {
+            base
+        }
+    }
+
+    /// 卡鐘操作中的遮罩：擋住所有點擊，顯示目前進度。
+    fn busy_overlay(&self) -> Element<'_, Message, Theme, iced::Renderer> {
+        let card = container(
+            column![
+                text("Loading...").size(26),
+                text(&self.status_line).size(14),
+            ]
+            .spacing(10)
+            .align_x(Alignment::Center),
+        )
+        .padding(24)
+        .max_width(560.0)
+        .style(container::rounded_box);
+
+        container(card)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .center_x(Length::Fill)
+            .center_y(Length::Fill)
+            .style(|_theme| container::Style {
+                background: Some(iced::Color::from_rgba(0.0, 0.0, 0.0, 0.45).into()),
+                ..container::Style::default()
+            })
             .into()
     }
 
@@ -1738,11 +1855,14 @@ async fn read_via_worker(
                 self.action_button("匯入 CSV（批次新增）", Message::ImportCsv),
                 self.action_button("重新整理清單", Message::RefreshPeople),
                 self.action_button("匯出 CSV", Message::ExportUsers),
+                self.action_button("收集診斷", Message::CollectDiag),
             ]
             .spacing(8),
             row![
                 self.action_button("上傳卡鐘", Message::CloudUpload),
                 self.action_button("同步卡鐘", Message::CloudSync),
+                checkbox(self.force_upload).on_toggle(Message::ToggleForceUpload),
+                text("以本機為準（覆蓋雲端姓名／人臉）").size(12),
                 text("雲端人員＋人臉").size(12),
             ]
             .spacing(8),
@@ -1814,17 +1934,7 @@ async fn read_via_worker(
         )
         .height(Length::Fill);
 
-        column![
-            text(&self.status_line).size(13),
-            if self.people_busy {
-                text("處理中…").size(16)
-            } else {
-                text("")
-            },
-            form,
-            list_area,
-            log_area
-        ]
+        column![text(&self.status_line).size(13), form, list_area, log_area]
         .spacing(12)
         .into()
     }

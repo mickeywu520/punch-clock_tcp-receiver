@@ -614,6 +614,27 @@ def cmd_write_alias(args: argparse.Namespace) -> int:
         return 0 if pkt.cmd == 0x04 else 1
 
 
+def cmd_clear_alias(args: argparse.Namespace) -> int:
+    """2EH 清除姓名（寫入 16 bytes 0x00，預設 dry-run）。
+
+    實機 85H 刪除人員不會清 alias，空位址會留下舊名字；用這道補清。
+    """
+    packet = sp.cmd_write_alias(args.did, args.addr, [""], args.encoding)
+    print("== 準備清除姓名 ==")
+    print(f"  人員位址      : {args.addr}")
+    print(f"  封包 HEX      : {packet.hex(' ').upper()}")
+    if not args.yes:
+        print("\n[DRY-RUN] 未送出。確認無誤後加上 --yes 才會實際寫入。")
+        return 0
+    with _connect(args) as client:
+        pkt = _txrx(client, packet, "Clear Alias")
+        if pkt.cmd != 0x04:
+            print(f"\n❌ 未取得 ACK（echo=0x{pkt.cmd:02X}）{_ack_status_text(pkt)}")
+            return 1
+        print("\n✅ 控制器回覆 ACK：該位址姓名已清空。")
+    return 0
+
+
 def cmd_dump_log(args: argparse.Namespace) -> int:
     """25H 讀取控制器事件記錄（可 --remove 逐筆刪除）。"""
     if args.count > 1 and not args.remove:
@@ -761,6 +782,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--encoding", default="big5", help="姓名編碼（預設 big5）")
     p.add_argument("--yes", action="store_true", help="確定送出")
     p.set_defaults(func=cmd_write_alias)
+
+    p = sub.add_parser(
+        "clear-alias", help="2EH 清除姓名（空位址殘留的舊名字，預設 dry-run）", parents=[common]
+    )
+    p.add_argument("--addr", type=int, required=True, help="人員位址")
+    p.add_argument("--encoding", default="big5", help="編碼（本指令寫全 0，不用於文字）")
+    p.add_argument("--yes", action="store_true", help="確定送出")
+    p.set_defaults(func=cmd_clear_alias)
 
     p = sub.add_parser("dump-log", help="25H 讀取事件記錄", parents=[common])
     p.add_argument("--count", type=int, default=1, help="讀取筆數（預設 1）")

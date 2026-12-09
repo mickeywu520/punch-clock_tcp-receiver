@@ -86,6 +86,8 @@ pub enum ClockSyncCmd {
         cfg: crate::config::CloudConfig,
         classroom: String,
         sync: bool,
+        /// true＝以卡鐘為準覆蓋雲端（僅「上傳卡鐘」按鈕會帶）。
+        force: bool,
         reply: tokio::sync::oneshot::Sender<Result<String, String>>,
     },
 }
@@ -301,8 +303,8 @@ pub async fn run_clock_sync(
             Ok(Some(ClockSyncCmd::DeleteUser { ip, port, addr, reply })) => {
                 delete_user_oneshot(&ip, port, addr, reply).await;
             }
-            Ok(Some(ClockSyncCmd::CloudRun { ip, port, cfg, classroom, sync, reply })) => {
-                cloud_run_oneshot(ip, port, cfg, classroom, sync, reply).await;
+            Ok(Some(ClockSyncCmd::CloudRun { ip, port, cfg, classroom, sync, force, reply })) => {
+                cloud_run_oneshot(ip, port, cfg, classroom, sync, force, reply).await;
             }
             Ok(Some(ClockSyncCmd::ReadPeopleWithFaces { ip, port, start, end, reply })) => {
                 read_people_with_faces_oneshot(&ip, port, start, end, reply).await;
@@ -362,8 +364,8 @@ pub async fn run_clock_sync(
             Ok(Some(ClockSyncCmd::DeleteUser { ip, port, addr, reply })) => {
                 delete_user_oneshot(&ip, port, addr, reply).await;
             }
-            Ok(Some(ClockSyncCmd::CloudRun { ip, port, cfg, classroom, sync, reply })) => {
-                cloud_run_oneshot(ip, port, cfg, classroom, sync, reply).await;
+            Ok(Some(ClockSyncCmd::CloudRun { ip, port, cfg, classroom, sync, force, reply })) => {
+                cloud_run_oneshot(ip, port, cfg, classroom, sync, force, reply).await;
             }
             Ok(Some(ClockSyncCmd::ReadPeopleWithFaces { ip, port, start, end, reply })) => {
                 read_people_with_faces_oneshot(&ip, port, start, end, reply).await;
@@ -473,10 +475,10 @@ async fn manage_session(
                     let _ = reply.send(res);
                     return Ok(());
                 }
-                Some(ClockSyncCmd::CloudRun { ip, port, cfg, classroom, sync, reply }) => {
-                    info!(%ip, port, sync, "cloud: worker 接手，先釋放 session");
+                Some(ClockSyncCmd::CloudRun { ip, port, cfg, classroom, sync, force, reply }) => {
+                    info!(%ip, port, sync, force, "cloud: worker 接手，先釋放 session");
                     drop(stream);
-                    cloud_run_oneshot(ip, port, cfg, classroom, sync, reply).await;
+                    cloud_run_oneshot(ip, port, cfg, classroom, sync, force, reply).await;
                     return Ok(());
                 }
                 Some(ClockSyncCmd::ReadPeopleWithFaces { ip, port, start, end, reply }) => {
@@ -583,13 +585,14 @@ async fn cloud_run_oneshot(
     cfg: crate::config::CloudConfig,
     classroom: String,
     sync: bool,
+    force: bool,
     reply: tokio::sync::oneshot::Sender<Result<String, String>>,
 ) {
-    info!(%ip, port, sync, "cloud: 一次性執行");
+    info!(%ip, port, sync, force, "cloud: 一次性執行");
     let res = if sync {
         crate::cloud::sync(&ip, port, &cfg, &classroom).await
     } else {
-        crate::cloud::upload_only(&ip, port, &cfg, &classroom).await
+        crate::cloud::upload_only(&ip, port, &cfg, &classroom, force).await
     };
     info!(ok = res.is_ok(), "cloud: 完成，回傳結果給 UI");
     let _ = reply.send(res);

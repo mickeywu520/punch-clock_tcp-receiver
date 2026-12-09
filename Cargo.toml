@@ -1,6 +1,6 @@
 [package]
 name = "punch-clock-tcp-receiver"
-version = "0.0.9"
+version = "0.1.0"
 edition = "2021"
 description = "SOYAL AR837EF punch clock TCP receiver that parses active-message events and forwards normalized JSON to GCP"
 license = "MIT"
@@ -23,6 +23,7 @@ tray-icon = "0.19"
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Security",
+    "Win32_System_Console",
     "Win32_System_Threading",
     "Win32_UI_WindowsAndMessaging",
 ] }

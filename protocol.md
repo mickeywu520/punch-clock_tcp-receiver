@@ -96,7 +96,7 @@ SOYAL Protocol 靈活使用技巧）。
 | `85H` | Erase user data | 刪除位址區間人員 | 參考 |
 | `86H` | Init anti-pass-back | 重設反潛回 | 未用 |
 | `87H` | Get User Parameters | **回讀人員** | 匯出 CSV |
-| `8FH` | Biometric data | 指紋/指靜脈/**人臉**模板 | 人臉（規劃） |
+| `8FH` | Biometric data | 指紋/指靜脈/**人臉**模板 | 人臉讀／寫／刪（Sub 31/32/33/34） |
 | `90H` | Black UID management | 黑名單 UID | 未用 |
 | `A6H` | System command | 重開機 / 參數重置 | 未用 |
 
@@ -295,12 +295,64 @@ Command `8F`，以 Sub Code 區分。依硬體模組有不同可用集：
 
 ### 9.1 人臉（Mode-EA）細節
 
-- **每人 784 bytes**，每次最多讀/寫 **200 bytes**，分段進行且每段間隔 **≥ 500ms**。
-- 讀取（Sub `33`）：`Addr HH HL LH LL(4) | Offset H L(2) | Bytes H L(2)`。
-  例：`ff 00 5a a5 00 0d 01 8f 33 00 00 03 78 00 00 00 c8 …`（讀位址 0x378、offset 0、200 bytes）。
-- 寫入（Sub `34`）：`Addr(4) | Total(2, 固定 0x0310) | Offset H L(2) | Bytes H L(2) | Data`；Echo `0x04`。
-  下載前必須先 `32` 刪除已註冊人臉。
+- **每人 784 bytes**（Total = `0x0310`），每次最多讀/寫 **200 bytes**，分段進行且每段間隔 **≥ 500ms**。
+- 全程使用 **長封包**（`FF 00 5A A5`），最後一段為 184 bytes。
 - 取得數量（Sub `31`）：`Addr(4)`；位址填 `0xFFFFFFFF` 回全體總數，否則回該使用者是否註冊。
+  回覆 `0x03`：`Source ID(1) | 00 00 | Count H | Count L`。
+
+#### 9.1.1 上傳（讀取）人臉 — 2.29.17 Sub Code `33`
+
+請求 Data（共 9 bytes）：
+
+| 欄位 | 值 | 說明 |
+| --- | --- | --- |
+| Node ID | `01` | 目的節點 |
+| Command | `8F` | 生物特徵資料 |
+| Sub Code | `33` | 從控制器上傳人臉資料 |
+| Addr HH HL LH LL | — | 人員位址，4 bytes **big endian** |
+| Offset H L | — | 模板內偏移，2 bytes |
+| Bytes H L | `00 C8` / `00 B8` | 本次讀取長度（200 / 184） |
+
+回覆（`0x03`，長封包）：`Source ID(1)` ＋ 本次讀取的模板 bytes（長度等於請求的 Bytes）。
+失敗回 `0x04`/`0x05`（本專案視為「該位址沒有人臉」）。
+
+4 段請求範例（位址 `0x0378`）：
+
+```
+ff 00 5a a5 00 0d 01 8f 33 00 00 03 78 00 00 00 c8 f1 f7  // offset 0x0000, 200 bytes
+ff 00 5a a5 00 0d 01 8f 33 00 00 03 78 00 c8 00 c8 39 07  // offset 0x00C8, 200 bytes
+ff 00 5a a5 00 0d 01 8f 33 00 00 03 78 01 90 00 c8 60 f7  // offset 0x0190, 200 bytes
+ff 00 5a a5 00 0d 01 8f 33 00 00 03 78 02 58 00 b8 db 2b  // offset 0x0258, 184 bytes
+```
+
+#### 9.1.2 下載（寫入）人臉 — 2.29.18 Sub Code `34`
+
+請求 Data：
+
+| 欄位 | 值 | 說明 |
+| --- | --- | --- |
+| Node ID / Command | `01` / `8F` | |
+| Sub Code | `34` | 下載人臉資料到控制器 |
+| Addr HH HL LH LL | — | 人員位址，4 bytes big endian |
+| Total H L | `03 10` | 整份模板總長，固定 **784**（0x0310） |
+| Offset H L | — | 本次資料在模板內的偏移 |
+| Bytes H L | `00 C8` / `00 B8` | 本次跟隨的資料長度 |
+| Data 0…n | — | 模板資料 |
+
+回覆：`0x04` ACK 或 `0x05` NACK（長封包 ACK 附控制器狀態）。
+**下載前必須先以 Sub `32` 刪除該位址已註冊的人臉**，否則寫入會被拒。
+
+4 段請求範例（位址 `0x0378`，`…` 為 200/184 bytes 模板資料）：
+
+```
+ff 00 5a a5 00 d7 01 8f 34 00 00 03 78 03 10 00 00 00 c8 00 00 <200B> 5f 97
+ff 00 5a a5 00 d7 01 8f 34 00 00 03 78 03 10 00 c8 00 c8 <200B> c5 f7
+ff 00 5a a5 00 d7 01 8f 34 00 00 03 78 03 10 01 90 00 c8 <200B> 20 9b
+ff 00 5a a5 00 c7 01 8f 34 00 00 03 78 03 10 02 58 00 b8 <184B> fb 7b
+```
+
+> 文件把 Total L 寫成「Fixed to 0x10」是筆誤，實際為 `0x00`（總長 `0x0310`＝784）。
+> 本專案 `src/punch_writer.rs`（`read_face` / `write_face`）與 `tools/face_copy.py` 皆以此實作。
 
 ### 9.2 指紋 / 指靜脈
 
@@ -347,6 +399,14 @@ Command `8F`，以 Sub Code 區分。依硬體模組有不同可用集：
     （例如只寫 `0x40`），刷卡會被當成「卡＋生物」多因子而**無法完成、不產生 M11**
    （面板顯示「影像 + 讀卡/密碼」）。以同一張卡 A/B 實測：`0x40`→無事件、`0x58`→M11。
     本專案 `AccessMode::mode_byte()` 已對三個模式分別加上 0x18。
+11. **85H 不會清姓名（alias）**：刪除人員後空位址仍留著舊姓名，卡鐘後台顯示
+    `Invalid` 但有名字。清姓名要另送 **2EH**：Index=該位址、Records=1、16 bytes 全 `0x00`。
+    本專案 `delete_user()` 已補這道（`build_clear_alias_data`）。
+12. **8FH 0x34 最後一段要 3～4 秒才回 ACK**（實測 3204～3747ms，其餘三段 4～170ms）。
+    3 秒 timeout 會誤判失敗、留下半套模板；之後讀取會出現 `0x05`／逾時交錯。
+    本專案最後一段改用 **10 秒** timeout（`FACE_FINAL_TIMEOUT`），並在刪除後等 500ms 再寫第一段。
+13. **8FH 讀取在卡鐘留有半套模板時會交錯失敗**：同一連線或新連線都一樣（一個 `0x05`、一個逾時）。
+    清空重建人臉後恢復正常，`0x05` 就代表該位址沒有臉。
 
 ---
 
@@ -359,6 +419,7 @@ Command `8F`，以 Sub Code 區分。依硬體模組有不同可用集：
 | 回讀人員並匯出 CSV | `src/punch_writer.rs`（`read_users` / `users_csv`） |
 | RTC 校時、事件拉取 worker | `src/ua.rs` |
 | 事件碼對照 M00~ | `src/function_codes.rs` |
+| 人臉探測／匯入／診斷（免 Python） | `src/bin/face_copy.rs`（`diag` / `import-faces`） |
 | 測試/驗證工具（權威） | `tools/soyal_proto.py`、`tools/punch_admin.py` |
 
 ---
@@ -369,3 +430,23 @@ Command `8F`，以 Sub Code 區分。依硬體模組有不同可用集：
 - `硬體Protocol及範例/Message File structure.pdf`（事件訊息格式）
 - `硬體Protocol及範例/SOYAL Protocol 靈活使用技巧_v221116-Final.pdf`
 - `硬體Protocol及範例/721_727H Protocol_EN.pdf`、`401ROxDIx protocol EN.pdf`
+
+---
+
+## 14. 教訓（Lessons learned，2026-12-10 人臉同步除錯）
+
+1. **文件寫的「至少 500ms」是間隔下限，不是回應時間**。8FH 0x34 最後一段實測 3.2～3.7 秒才回 ACK。
+   timeout 要用「實測最大值 × 2.5 以上」來訂，不要用文件範例的節奏推估。
+2. **NACK（`0x05`）不代表「沒有資料」**。卡鐘留有半套模板時，同一個位址會一次 `0x05`、一次不回。
+   先排除裝置狀態，再相信 NACK。
+3. **「先刪後寫」的指令，失敗會破壞原有資料**。8FH `0x32` 刪完若寫入失敗，舊模板已經沒了，
+   還留下半套模板讓後續讀取交錯失敗。這類指令的 timeout 與重試要留足裕度。
+4. **「讀到空清單」可能是失敗，不是事實**。87H 第一包被 NACK 時 `read_users` 會回 0 人，
+   照著同步就會把整批人員重加。讀到空資料要重讀或驗證，不要直接當真。
+5. **一次只改一個變因**。先用假卡鐘確認封包，再用 `face_copy diag` 把「連線」「位址」「裝置狀態」
+   三個變因分開，才證明問題不在封包格式（datasheet 對照是對的）。
+6. **把診斷做進工具**。現場沒有 Python，所以 `face_copy.exe` 內建 `diag`（產出 `face_diag.txt`）
+   與 `import-faces`（吃雲端 `/roster` JSON，用卡號對位址）。
+7. **清空重建是有效的 baseline**。卡鐘留有半套模板時，任何讀寫都會交錯失敗；清空後重寫一次，
+   行為立刻恢復正常（4/4 成功、讀取 4 個位址正確）。
+8. **回覆的 Source ID 是 `00` 是正常的**，不是錯誤；不要拿它當失敗條件。

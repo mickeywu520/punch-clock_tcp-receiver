@@ -238,6 +238,16 @@ fn delete_face(stream: &mut TcpStream, addr: u32, timeout: Duration) -> bool {
 }
 
 fn write_face(stream: &mut TcpStream, addr: u32, blob: &[u8], timeout: Duration) -> Result<(), String> {
+    write_face_gap(stream, addr, blob, timeout, GAP)
+}
+
+fn write_face_gap(
+    stream: &mut TcpStream,
+    addr: u32,
+    blob: &[u8],
+    timeout: Duration,
+    gap: Duration,
+) -> Result<(), String> {
     if blob.len() != TEMPLATE_SIZE {
         return Err(format!(
             "template must be {TEMPLATE_SIZE} bytes, got {}",
@@ -245,18 +255,25 @@ fn write_face(stream: &mut TcpStream, addr: u32, blob: &[u8], timeout: Duration)
         ));
     }
     delete_face(stream, addr, timeout);
+    sleep(gap);
     let mut offset = 0usize;
     while offset < TEMPLATE_SIZE {
         let chunk = &blob[offset..(offset + CHUNK).min(TEMPLATE_SIZE)];
+        // 最後一段實測常超過 5 秒才回 ACK，單獨給比較長的等待。
+        let chunk_timeout = if offset + chunk.len() >= TEMPLATE_SIZE {
+            Duration::from_secs(10)
+        } else {
+            timeout
+        };
         let (cmd, _) =
-            request(stream, &download_packet(addr, offset as u16, chunk), timeout).map_err(|e| e.to_string())?;
+            request(stream, &download_packet(addr, offset as u16, chunk), chunk_timeout).map_err(|e| e.to_string())?;
         if cmd != ACK {
             return Err(format!("0x34 reply 0x{cmd:02X} at offset {offset}"));
         }
         offset += chunk.len();
         eprintln!("  write {offset}/{TEMPLATE_SIZE}");
         if offset < TEMPLATE_SIZE {
-            sleep(GAP);
+            sleep(gap);
         }
     }
     Ok(())
@@ -276,6 +293,24 @@ struct ImportPerson {
     name: Option<String>,
     #[serde(default)]
     face_b64: Option<String>,
+}
+
+/// 雲端 `/roster` 的 JSON（`{version, people:[...]}`，沒有 addr）。
+#[derive(Deserialize)]
+struct RosterFile {
+    #[serde(default)]
+    people: Vec<RosterPersonIn>,
+}
+
+#[derive(Deserialize)]
+struct RosterPersonIn {
+    card_uid: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    face_b64: Option<String>,
+    #[serde(default)]
+    deleted: bool,
 }
 
 fn b64_decode(s: &str) -> Result<Vec<u8>, String> {
@@ -599,6 +634,118 @@ fn run(args: &[String]) -> Result<i32, String> {
             println!("imported {ok} people, {fail} failed");
             Ok(if fail == 0 { 0 } else { 1 })
         }
+        "import-faces" => {
+            let yes = args.iter().any(|a| a == "--yes");
+            let host = need(args, "--host")?;
+            let inp = need(args, "--in")?;
+            let text = fs::read_to_string(&inp).map_err(|e| e.to_string())?;
+            // 吃兩種格式：雲端 /roster（{version, people:[…]}）或裸陣列。
+            let people: Vec<RosterPersonIn> = match serde_json::from_str::<Vec<RosterPersonIn>>(&text)
+            {
+                Ok(v) => v,
+                Err(_) => serde_json::from_str::<RosterFile>(&text)
+                    .map_err(|e| format!("bad json: {e}"))?
+                    .people,
+            };
+            let with_face: Vec<&RosterPersonIn> = people
+                .iter()
+                .filter(|p| {
+                    !p.deleted
+                        && p.face_b64
+                            .as_deref()
+                            .map(|s| !s.trim().is_empty())
+                            .unwrap_or(false)
+                })
+                .collect();
+            println!("json 內 {} 人，其中 {} 人有臉", people.len(), with_face.len());
+            if with_face.is_empty() {
+                println!("沒有可匯入的人臉");
+                return Ok(0);
+            }
+            let mut s = open(&host, port, timeout).map_err(|e| e.to_string())?;
+            let users = read_user_records(&mut s, 1, 2048, timeout);
+            drop(s); // 87H 大量讀取後重新連線，人臉指令才不會被卡鐘吃掉
+            let gap_ms = arg(args, "--gap-ms")
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(500)
+                .max(100);
+            let gap = Duration::from_millis(gap_ms);
+            let mut addr_by_uid: std::collections::HashMap<String, u32> =
+                std::collections::HashMap::new();
+            for u in &users {
+                addr_by_uid.insert(u.uid_hex.to_uppercase(), u.addr);
+            }
+            println!("卡鐘上讀到 {} 人（已重新連線，gap={gap_ms}ms）", users.len());
+            let mut ok = 0u32;
+            let mut fail = 0u32;
+            for p in with_face {
+                let uid = p.card_uid.trim().to_uppercase();
+                let name = p.name.as_deref().unwrap_or("");
+                let Some(&addr) = addr_by_uid.get(&uid) else {
+                    println!("略過 {uid} {name}：卡鐘上沒有這個卡號");
+                    fail += 1;
+                    continue;
+                };
+                if !yes {
+                    println!("[DRY-RUN] 會寫入 addr={addr} {uid} {name}");
+                    continue;
+                }
+                let blob = match p.face_b64.as_deref().map(b64_decode).transpose() {
+                    Ok(Some(b)) if b.len() == TEMPLATE_SIZE => b,
+                    Ok(Some(b)) => {
+                        println!("addr={addr} {uid}: 人臉長度 {} != 784，略過", b.len());
+                        fail += 1;
+                        continue;
+                    }
+                    Ok(None) => continue,
+                    Err(e) => {
+                        println!("addr={addr} {uid}: base64 解碼失敗 {e}");
+                        fail += 1;
+                        continue;
+                    }
+                };
+                let mut written = false;
+                let mut last_err = String::new();
+                for attempt in 1..=2u32 {
+                    let mut fs = match open(&host, port, timeout) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            last_err = e.to_string();
+                            sleep(Duration::from_millis(1000));
+                            continue;
+                        }
+                    };
+                    sleep(Duration::from_millis(500));
+                    print!("addr={addr} {uid} {name} [try {attempt}]: ");
+                    io::stdout().flush().ok();
+                    match write_face_gap(&mut fs, addr, &blob, timeout, gap) {
+                        Ok(()) => {
+                            println!("OK");
+                            written = true;
+                            break;
+                        }
+                        Err(e) => {
+                            println!("FAILED: {e}");
+                            last_err = e;
+                        }
+                    }
+                    drop(fs);
+                    sleep(Duration::from_millis(1000));
+                }
+                if written {
+                    ok += 1;
+                } else {
+                    println!("  → {uid} 放棄：{last_err}");
+                    fail += 1;
+                }
+            }
+            if !yes {
+                println!("[DRY-RUN] 未寫入；確認後加 --yes");
+                return Ok(0);
+            }
+            println!("人臉匯入完成：成功 {ok}、失敗 {fail}");
+            Ok(if fail == 0 { 0 } else { 1 })
+        }
         "export" => {
             let host = need(args, "--host")?;
             let from = arg(args, "--from")
@@ -700,6 +847,112 @@ fn run(args: &[String]) -> Result<i32, String> {
                 sleep(Duration::from_millis(20));
             }
             println!("found {found} address(es) with face in {from}..={to}");
+            Ok(0)
+        }
+        "diag" => {
+            let host = need(args, "--host")?;
+            let from = arg(args, "--from")
+                .and_then(|v| v.parse::<u32>().ok())
+                .unwrap_or(1);
+            let to = arg(args, "--to")
+                .and_then(|v| v.parse::<u32>().ok())
+                .unwrap_or(27);
+            if to < from || to - from > 4096 {
+                return Err("bad diag range".to_string());
+            }
+            let out = arg(args, "--out").unwrap_or_else(|| "face_diag.txt".to_string());
+            let gap_ms = arg(args, "--gap-ms")
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(100);
+            let mut lines: Vec<String> = Vec::new();
+            macro_rules! emit {
+                ($($t:tt)*) => {{
+                    let s = format!($($t)*);
+                    println!("{s}");
+                    lines.push(s);
+                }};
+            }
+            // 只讀 offset 0（200 bytes）判斷該位址有沒有臉，並量測回應時間。
+            let probe = |s: &mut TcpStream, addr: u32| -> (String, u128) {
+                let t = Instant::now();
+                let res = match request(
+                    s,
+                    &upload_packet(addr, 0, CHUNK as u16),
+                    Duration::from_secs(3),
+                ) {
+                    Ok((DATA, data)) => format!("DATA {}B", data.len().saturating_sub(1)),
+                    Ok((cmd, _)) => format!("echo 0x{cmd:02X}"),
+                    Err(e) => format!("ERROR {e}"),
+                };
+                (res, t.elapsed().as_millis())
+            };
+
+            emit!(
+                "# face diag {}",
+                chrono::Local::now().format("%Y-%m-%d %H:%M:%S")
+            );
+            emit!("# host={host}:{port} range={from}..={to} gap={gap_ms}ms");
+            let mut with_face: Vec<u32> = Vec::new();
+            let mut no_face: Vec<u32> = Vec::new();
+
+            emit!("== pass 1: 同一條連線逐位址探測 (0x33 offset=0) ==");
+            {
+                let mut s = open(&host, port, timeout).map_err(|e| e.to_string())?;
+                for addr in from..=to {
+                    let (res, ms) = probe(&mut s, addr);
+                    if res.starts_with("DATA") {
+                        with_face.push(addr);
+                    } else {
+                        no_face.push(addr);
+                    }
+                    emit!("addr {addr}: {res} ms={ms}");
+                    sleep(Duration::from_millis(gap_ms));
+                }
+            }
+            emit!(
+                "pass 1 summary: 有臉 {} 個, 無回應/無臉 {} 個",
+                with_face.len(),
+                no_face.len()
+            );
+            emit!("  with face: {with_face:?}");
+            emit!("  no face  : {no_face:?}");
+
+            emit!("== pass 2: 每個位址開新連線重測（驗證 session 假設）==");
+            let samples: Vec<u32> = with_face
+                .iter()
+                .take(3)
+                .chain(no_face.iter().take(3))
+                .copied()
+                .collect();
+            if samples.is_empty() {
+                emit!("  (沒有樣本)");
+            }
+            for addr in samples {
+                let mut s = open(&host, port, timeout).map_err(|e| e.to_string())?;
+                let (res, ms) = probe(&mut s, addr);
+                emit!("addr {addr}: {res} ms={ms} (new conn)");
+                drop(s);
+                sleep(Duration::from_millis(300));
+            }
+
+            emit!("== pass 3: 完整讀取第一筆有臉的位址（784 bytes）==");
+            if let Some(&addr) = with_face.first() {
+                let mut s = open(&host, port, timeout).map_err(|e| e.to_string())?;
+                match read_face(&mut s, addr, timeout) {
+                    Ok(b) => emit!("addr {addr}: 完整讀取成功 {} bytes", b.len()),
+                    Err(e) => emit!("addr {addr}: 完整讀取失敗 {e}"),
+                }
+            } else {
+                emit!("pass 1 沒找到有臉的位址，略過");
+            }
+
+            let mut text = String::from("\u{FEFF}");
+            for l in &lines {
+                text.push_str(l);
+                text.push_str("\r\n");
+            }
+            fs::write(&out, text).map_err(|e| e.to_string())?;
+            println!("report saved -> {out}");
             Ok(0)
         }
         "dump" => {
@@ -838,8 +1091,10 @@ fn run(args: &[String]) -> Result<i32, String> {
              count     --host H --addr A\n\
              info      --host H\n\
              scan      --host H [--from 1] [--to 20]\n\
+             diag      --host H [--from 1] [--to 27] [--gap-ms 100] [--out face_diag.txt]\n\
              export    --host H [--from 1] [--to 2048] [--out people.json] [--no-face]\n\
              import    --host H --in people.json --yes\n\
+             import-faces --host H --in people.json [--yes]\n\
              dump      --host H [--from 1] [--to 10] [--out-dir DIR] [--json|--b64]\n\
              read      --host H --addr A [--out FILE] [--b64] [--json]\n\
              write     --host H --addr A --in FILE --yes\n\
@@ -849,6 +1104,10 @@ fn run(args: &[String]) -> Result<i32, String> {
 }
 
 fn main() {
+    #[cfg(windows)]
+    unsafe {
+        windows_sys::Win32::System::Console::SetConsoleOutputCP(65001);
+    }
     let args: Vec<String> = env::args().skip(1).collect();
     match run(&args) {
         Ok(code) => std::process::exit(code),

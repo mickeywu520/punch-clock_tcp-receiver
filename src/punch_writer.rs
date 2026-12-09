@@ -9,6 +9,7 @@
 //! * 2EH 姓名：`Addr(3) count(1) 16B Big5 字串`（大端）
 //! * 87H：`Addr(2) nums(1)`，回 24-byte records（不含位址）
 
+use std::io::Write as _;
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -43,9 +44,37 @@ pub const FACE_WRITE: u8 = 0x34; // 寫入人臉
 pub const FACE_TEMPLATE: usize = 784;
 pub const FACE_CHUNK: usize = 200;
 pub const FACE_GAP: Duration = Duration::from_millis(500);
+/// 最後一段（184 bytes）實測常超過 3 秒才回 ACK（卡鐘要寫入/驗證模板），
+/// 逾時就整筆判失敗會誤報；單獨給比較長的等待時間。
+pub const FACE_FINAL_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub const CMD_SYSTEM: u8 = 0xA6; // 系統指令
 pub const SYS_REBOOT: u8 = 0xFD; // 重開機（A6 FD）
+
+// ---------------------------------------------------------------------------
+// 診斷記錄（人臉同步用；除錯時整包寄回）
+// ---------------------------------------------------------------------------
+
+/// 診斷檔目錄：exe 所在資料夾的 `logs`（找不到 exe 路徑時退回 CWD）。
+pub(crate) fn logs_dir() -> std::path::PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("logs")))
+        .unwrap_or_else(|| std::path::PathBuf::from("logs"))
+}
+
+/// 追加一行到 `logs/face.log`；超過 4MB 先輪替成 `face.log.1`。
+pub(crate) fn diag(msg: &str) {
+    let dir = logs_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("face.log");
+    if std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) > 4 * 1024 * 1024 {
+        let _ = std::fs::rename(&path, dir.join("face.log.1"));
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = writeln!(f, "{} {msg}", chrono::Local::now().format("%Y-%m-%d %H:%M:%S"));
+    }
+}
 
 /// 是否為寫入指令的「終結」回應碼（ACK/NACK/認證/協定錯誤）。
 pub fn is_terminal(cmd: u8) -> bool {
@@ -344,6 +373,17 @@ pub fn build_user_record_preserving(
     rec
 }
 
+/// 2EH 清除姓名的封包資料：同寫入格式，但 16 bytes 全 0（空字串）。
+pub fn build_clear_alias_data(addr: u16) -> Vec<u8> {
+    let mut data = Vec::with_capacity(20);
+    data.push(0); // 位址 3 bytes 大端，先 MSB（0）
+    data.extend_from_slice(&addr.to_be_bytes());
+    data.push(1); // count
+    data.extend_from_slice(&[0u8; 16]);
+    data
+}
+
+
 /// 2EH 姓名封包資料：`Addr(3) count(1) 16B Big5`。
 pub fn build_alias_data(addr: u16, name: &str, encoding: &'static encoding_rs::Encoding) -> Result<Vec<u8>, String> {
     let (bytes, _, _) = encoding.encode(name);
@@ -459,6 +499,28 @@ impl Conn {
             Err(e) => warn!(ip = %self.ip, port = self.port, %e, "write: 回覆失敗"),
         }
         r
+    }
+
+    /// 送出一次，然後跳過非終結碼（echo／遲到的事件包），等到 ACK/NACK 為止。
+    /// 不重送、不重連：人臉分段寫入中途斷線會留下不完整模板，交由上層整筆重做。
+    async fn request_terminal(&mut self, pkt: &[u8], timeout: Duration) -> Result<Reply, String> {
+        debug!(ip = %self.ip, port = self.port, hex = %hex_dbg(pkt), "write: 送出封包（等終結碼）");
+        self.stream
+            .write_all(pkt)
+            .await
+            .map_err(|e| format!("送出封包失敗：{e}"))?;
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let p = self.next_packet(deadline).await?;
+            if is_terminal(p.cmd) {
+                return Ok(p);
+            }
+            diag(&format!(
+                "face write: 忽略非終結回覆 0x{:02X}（{} bytes）",
+                p.cmd,
+                p.data.len()
+            ));
+        }
     }
 
     /// 寫入指令後，跳過 echo（含 0x00 / 自身 cmd），等到終結 code 才回。
@@ -772,7 +834,23 @@ async fn read_face_on(conn: &mut Conn, did: u8, addr: u16) -> Result<Vec<u8>, St
         data.extend_from_slice(&(offset as u16).to_be_bytes());
         data.extend_from_slice(&size.to_be_bytes());
         let pkt = build_large(did, CMD_FACE, &data);
-        let r = conn.request(&pkt, OP_TIMEOUT).await?;
+        let started = std::time::Instant::now();
+        let r = conn.request(&pkt, OP_TIMEOUT).await;
+        let ms = started.elapsed().as_millis();
+        match &r {
+            Ok(p) if p.cmd == CMD_DATA => diag(&format!(
+                "read face addr={addr} offset={offset} size={size} ok data={} ms={ms}",
+                p.data.len()
+            )),
+            Ok(p) => diag(&format!(
+                "read face addr={addr} offset={offset} size={size} FAIL echo=0x{:02X} ms={ms}",
+                p.cmd
+            )),
+            Err(e) => diag(&format!(
+                "read face addr={addr} offset={offset} size={size} FAIL {e} ms={ms}"
+            )),
+        }
+        let r = r?;
         if r.cmd != CMD_DATA {
             return Err(format!("8FH 0x33 回覆 0x{:02X}", r.cmd));
         }
@@ -790,6 +868,7 @@ async fn read_face_on(conn: &mut Conn, did: u8, addr: u16) -> Result<Vec<u8>, St
             tokio::time::sleep(FACE_GAP).await;
         }
     }
+    diag(&format!("read face addr={addr} DONE bytes={}", out.len()));
     Ok(out)
 }
 
@@ -832,15 +911,20 @@ pub async fn write_face(
     let mut conn = Conn::open(ip, port).await?;
     warm_up(&mut conn, did, OP_TIMEOUT).await?;
 
-    let mut del = vec![FACE_DELETE];
-    del.extend_from_slice(&u32::from(addr).to_be_bytes());
-    del.extend_from_slice(&u32::from(addr).to_be_bytes());
+    let started = std::time::Instant::now();
     let r = conn
-        .request(&build_short(did, CMD_FACE, &del), OP_TIMEOUT)
+        .request(&build_short(did, CMD_FACE, &build_face_delete_data(addr)), OP_TIMEOUT)
         .await?;
+    diag(&format!(
+        "write face addr={addr} delete echo=0x{:02X} ms={}",
+        r.cmd,
+        started.elapsed().as_millis()
+    ));
     if r.cmd != ECHO_ACK && r.cmd != ECHO_NACK {
         return Err(format!("8FH 0x32 回覆 0x{:02X}", r.cmd));
     }
+    // 刪除後模組可能還在處理，立刻寫第一段容易失敗；比照分段間隔。
+    tokio::time::sleep(FACE_GAP).await;
 
     let mut offset = 0usize;
     while offset < FACE_TEMPLATE {
@@ -852,7 +936,37 @@ pub async fn write_face(
         data.extend_from_slice(&(chunk.len() as u16).to_be_bytes());
         data.extend_from_slice(chunk);
         let pkt = build_large(did, CMD_FACE, &data);
-        let r = conn.request(&pkt, OP_TIMEOUT).await?;
+        let last_chunk = offset + chunk.len() >= FACE_TEMPLATE;
+        let timeout = if last_chunk {
+            FACE_FINAL_TIMEOUT
+        } else {
+            OP_TIMEOUT
+        };
+        let started = std::time::Instant::now();
+        let r = conn.request_terminal(&pkt, timeout).await;
+        let ms = started.elapsed().as_millis();
+        match &r {
+            Ok(p) => {
+                if p.did != 0 && p.did != did {
+                    diag(&format!(
+                        "write face addr={addr} offset={offset}: 回覆來源 did={}（預期 {did}）",
+                        p.did
+                    ));
+                }
+                diag(&format!(
+                    "write face addr={addr} offset={offset} size={} echo=0x{:02X} ms={ms} timeout={}s",
+                    chunk.len(),
+                    p.cmd,
+                    timeout.as_secs()
+                ));
+            }
+            Err(e) => diag(&format!(
+                "write face addr={addr} offset={offset} size={} FAIL {e} ms={ms} timeout={}s",
+                chunk.len(),
+                timeout.as_secs()
+            )),
+        }
+        let r = r?;
         if r.cmd != ECHO_ACK {
             return Err(format!("8FH 0x34 回覆 0x{:02X}", r.cmd));
         }
@@ -861,6 +975,7 @@ pub async fn write_face(
             tokio::time::sleep(FACE_GAP).await;
         }
     }
+    diag(&format!("write face addr={addr} DONE"));
     Ok(())
 }
 
@@ -1089,8 +1204,9 @@ pub fn build_face_delete_data(addr: u16) -> Vec<u8> {
     data
 }
 
-/// 刪除單一人員：85H 清人員資料，再以 8FH 0x32 清人臉。
-/// 人臉未註冊時可能回 NACK；人員已刪除即視為成功，只回報人臉結果。
+/// 刪除單一人員：85H 清人員資料、2EH 清姓名、8FH 0x32 清人臉。
+/// 實機 85H 不會清 alias，不補 2EH 會在空位址留下舊名字（後台顯示 Invalid + 名字）。
+/// 姓名／人臉未註冊時可能回 NACK；人員已刪除即視為成功，逐項回報未清的項目。
 pub async fn delete_user(ip: &str, port: u16, did: u8, addr: u16) -> Result<String, String> {
     if addr == 0 {
         return Err("人員位址不可為 0".to_string());
@@ -1112,15 +1228,27 @@ pub async fn delete_user(ip: &str, port: u16, did: u8, addr: u16) -> Result<Stri
         Err(msg) => return Err(msg),
     }
 
+    let mut notes: Vec<String> = Vec::new();
+
+    let apkt = build_short(did, CMD_WRITE_ALIAS, &build_clear_alias_data(addr));
+    info!(addr, "delete: 2EH 清除姓名");
+    match conn.request(&apkt, OP_TIMEOUT).await {
+        Ok(r) if r.cmd == ECHO_ACK => {}
+        Ok(r) => notes.push(format!("姓名未清除：{} (0x{:02X})", echo_name(r.cmd), r.cmd)),
+        Err(e) => notes.push(format!("姓名清除失敗：{e}")),
+    }
+
     let fpkt = build_short(did, CMD_FACE, &build_face_delete_data(addr));
     match conn.request(&fpkt, OP_TIMEOUT).await {
-        Ok(r) if r.cmd == ECHO_ACK => Ok(format!("人員與人臉已刪除（位址 {addr}）")),
-        Ok(r) => Ok(format!(
-            "人員已刪除；人臉未清除：{} (0x{:02X})",
-            echo_name(r.cmd),
-            r.cmd
-        )),
-        Err(e) => Ok(format!("人員已刪除；人臉清除失敗：{e}")),
+        Ok(r) if r.cmd == ECHO_ACK => {}
+        Ok(r) => notes.push(format!("人臉未清除：{} (0x{:02X})", echo_name(r.cmd), r.cmd)),
+        Err(e) => notes.push(format!("人臉清除失敗：{e}")),
+    }
+
+    if notes.is_empty() {
+        Ok(format!("人員、姓名與人臉已刪除（位址 {addr}）"))
+    } else {
+        Ok(format!("人員已刪除（位址 {addr}）；{}", notes.join("；")))
     }
 }
 
@@ -1310,6 +1438,15 @@ mod tests {
         assert_eq!(data[3], 1); // count
         assert_eq!(&data[4..8], &[0xB4, 0xFA, 0xB8, 0xD5]);
         assert!(data[8..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn clear_alias_data_is_zero_name() {
+        let data = build_clear_alias_data(1234);
+        assert_eq!(data.len(), 20);
+        assert_eq!(&data[..3], &[0x00, 0x04, 0xD2]); // addr 1234 3 bytes BE
+        assert_eq!(data[3], 1); // count
+        assert!(data[4..].iter().all(|&b| b == 0));
     }
 
     #[test]
