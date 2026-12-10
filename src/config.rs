@@ -196,8 +196,8 @@ pub struct CloudConfig {
     /// 例如 nangong-01
     pub agent_id: String,
     pub timeout_secs: u64,
-    /// 定時上傳（預設不啟用）
-    pub auto_upload: bool,
+    /// 定時同步：上傳＋下載套用（預設不啟用）
+    pub auto_sync: bool,
     pub interval_minutes: u64,
 }
 
@@ -208,7 +208,7 @@ impl Default for CloudConfig {
             api_key: None,
             agent_id: "clock-01".to_string(),
             timeout_secs: 120,
-            auto_upload: false,
+            auto_sync: false,
             interval_minutes: 60,
         }
     }

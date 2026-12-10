@@ -151,7 +151,7 @@ pub struct InitialSettings {
     pub cloud_endpoint: String,
     pub cloud_api_key: String,
     pub cloud_agent_id: String,
-    pub cloud_auto_upload: bool,
+    pub cloud_auto_sync: bool,
     pub cloud_auto_interval: String,
     pub status_line: String,
 }
@@ -197,12 +197,14 @@ pub enum Message {
     EditCloudEndpoint(String),
     EditCloudApiKey(String),
     EditCloudAgentId(String),
-    ToggleAutoUpload(bool),
+    ToggleAutoSync(bool),
     EditAutoInterval(String),
     ToggleForceUpload(bool),
     CloudUpload,
     CloudSync,
     CloudDone(Result<String, String>),
+    /// 新增人員後單筆上傳雲端（force=true）。
+    PersonUploaded(Result<String, String>),
     RebootClock,
     RebootDone(Result<String, String>),
     Save,
@@ -225,7 +227,7 @@ pub enum Message {
     AddPersonPrecheck(
         Result<(Vec<punch_writer::ReadUser>, punch_writer::PersonEntry, bool), String>,
     ),
-    AddPersonDone(Result<Vec<punch_writer::WriteOutcome>, String>),
+    AddPersonDone(bool, Result<Vec<punch_writer::WriteOutcome>, String>),
     /// 更新目前載入的人員。
     UpdatePerson,
     /// 刪除目前載入的人員（需按兩次確認）。
@@ -287,9 +289,11 @@ struct App {
     edit_cloud_endpoint: String,
     edit_cloud_api_key: String,
     edit_cloud_agent_id: String,
-    auto_upload: bool,
+    auto_sync: bool,
     edit_auto_interval: String,
-    last_auto_upload: Instant,
+    last_auto_sync: Instant,
+    /// 定時同步進行中：完成前不再觸發下一輪（同步比間隔久時防無限循環）。
+    auto_sync_running: bool,
     /// 「上傳卡鐘」是否以卡鐘為準覆蓋雲端（只存本次 session，不寫 config）。
     force_upload: bool,
 
@@ -433,9 +437,10 @@ impl App {
             edit_cloud_endpoint: flags.initial.cloud_endpoint,
             edit_cloud_api_key: flags.initial.cloud_api_key,
             edit_cloud_agent_id: flags.initial.cloud_agent_id,
-            auto_upload: flags.initial.cloud_auto_upload,
+            auto_sync: flags.initial.cloud_auto_sync,
             edit_auto_interval: flags.initial.cloud_auto_interval,
-            last_auto_upload: Instant::now(),
+            last_auto_sync: Instant::now(),
+            auto_sync_running: false,
             force_upload: false,
             status_line: flags.initial.status_line,
             test_status: None,
@@ -495,7 +500,7 @@ impl App {
                     self.names_requested = true;
                     task = task.chain(self.refresh_names_task());
                 }
-                if self.auto_upload && !self.people_busy {
+                if self.auto_sync && !self.people_busy && !self.auto_sync_running {
                     let interval = self
                         .edit_auto_interval
                         .trim()
@@ -507,10 +512,11 @@ impl App {
                         && !self.edit_cloud_api_key.trim().is_empty()
                         && !self.edit_cloud_agent_id.trim().is_empty();
                     if ready
-                        && self.last_auto_upload.elapsed() >= Duration::from_secs(interval * 60)
+                        && self.last_auto_sync.elapsed() >= Duration::from_secs(interval * 60)
                     {
-                        self.last_auto_upload = Instant::now();
-                        task = task.chain(self.start_cloud(false, false));
+                        self.last_auto_sync = Instant::now();
+                        self.auto_sync_running = true;
+                        task = task.chain(self.start_cloud(true, false));
                     }
                 }
                 task
@@ -611,9 +617,12 @@ impl App {
                 self.edit_cloud_agent_id = s;
                 Task::none()
             }
-            Message::ToggleAutoUpload(v) => {
-                self.auto_upload = v;
-                self.last_auto_upload = Instant::now();
+            Message::ToggleAutoSync(v) => {
+                self.auto_sync = v;
+                self.last_auto_sync = Instant::now();
+                if !v {
+                    self.auto_sync_running = false;
+                }
                 Task::none()
             }
             Message::EditAutoInterval(s) => {
@@ -631,6 +640,11 @@ impl App {
             Message::CloudSync => self.start_cloud(true, false),
             Message::CloudDone(res) => {
                 self.people_busy = false;
+                // 定時同步完成後才重新計時，避免同步時間超過間隔造成連環觸發。
+                if self.auto_sync_running {
+                    self.auto_sync_running = false;
+                    self.last_auto_sync = Instant::now();
+                }
                 match res {
                     Ok(msg) => {
                         self.force_upload = false;
@@ -639,6 +653,21 @@ impl App {
                     }
                     Err(msg) => {
                         self.status_line = format!("雲端操作失敗：{msg}");
+                        self.push_people_log(format!("✗ {msg}"));
+                    }
+                }
+                Task::none()
+            }
+            Message::PersonUploaded(res) => {
+                match res {
+                    Ok(msg) => {
+                        self.status_line = msg.clone();
+                        self.push_people_log(format!("✓ {msg}"));
+                    }
+                    Err(msg) => {
+                        // 卡鐘已寫入成功，只有雲端失敗；不回滾、不重試。
+                        let msg = format!("雲端上傳失敗（卡鐘已寫入）：{msg}");
+                        self.status_line = msg.clone();
                         self.push_people_log(format!("✗ {msg}"));
                     }
                 }
@@ -691,7 +720,7 @@ impl App {
                 let cloud_endpoint = self.edit_cloud_endpoint.trim().to_string();
                 let cloud_api_key = self.edit_cloud_api_key.trim().to_string();
                 let cloud_agent_id = self.edit_cloud_agent_id.trim().to_string();
-                let auto_upload = self.auto_upload;
+                let auto_sync = self.auto_sync;
                 let auto_interval = self.edit_auto_interval.trim().to_string();
                 Task::perform(
                     async move {
@@ -708,7 +737,7 @@ impl App {
                             cloud_endpoint,
                             cloud_api_key,
                             cloud_agent_id,
-                            auto_upload,
+                            auto_sync,
                             auto_interval,
                         )
                         .await
@@ -837,6 +866,7 @@ impl App {
                     addr,
                     mode: self.access_mode,
                     preserve: None,
+                    clear_face: false,
                 };
                 self.people_busy = true;
                 self.status_line =
@@ -882,6 +912,7 @@ impl App {
                     addr: Some(editing.addr),
                     mode: self.access_mode,
                     preserve: Some(editing.raw),
+                    clear_face: false,
                 };
                 self.people_busy = true;
                 self.status_line = format!("正在更新位址 {} …", editing.addr);
@@ -895,7 +926,7 @@ impl App {
                 )
             }
             Message::AddPersonPrecheck(res) => {
-                let (users, entry, is_update) = match res {
+                let (users, mut entry, is_update) = match res {
                     Ok(v) => v,
                     Err(msg) => {
                         self.people_busy = false;
@@ -913,22 +944,31 @@ impl App {
                         return Task::none();
                     }
                 };
-                // 卡片 UID 是唯一鍵：重複一律阻擋（更新時同一筆位址放行）。
+                // 卡片 UID 是唯一鍵：更新同一筆放行；新增遇同卡號改成強制覆蓋（按第二次才做）。
+                let mut overwrite = false;
                 if let Some(u) = card_dup(&users, &uid_hex) {
-                    let same_slot = is_update && entry.addr == Some(u.addr);
+                    let same_slot = entry.addr == Some(u.addr);
                     if !same_slot {
-                        self.people_busy = false;
-                        let msg = format!(
-                            "已阻擋：卡號已存在於位址 {}（{}）。請先刪除舊人員，或改用其他卡號。",
-                            u.addr,
-                            u.name.as_deref().unwrap_or("無姓名")
-                        );
-                        self.status_line = msg.clone();
-                        self.push_people_log(format!("✗ {msg}"));
-                        return Task::none();
+                        if self.pending_confirm.as_deref() != Some(uid_hex.as_str()) {
+                            self.pending_confirm = Some(uid_hex.clone());
+                            self.people_busy = false;
+                            let msg = format!(
+                                "提醒：卡號已存在於位址 {}（{}）。再按一次「新增」將覆蓋姓名並清除人臉。",
+                                u.addr,
+                                u.name.as_deref().unwrap_or("無姓名")
+                            );
+                            self.status_line = msg.clone();
+                            self.push_people_log(format!("⚠ {msg}"));
+                            return Task::none();
+                        }
+                        // 第二次確認：寫回既有位址，保留 PIN／群組／到期日，並清除人臉。
+                        overwrite = true;
+                        entry.addr = Some(u.addr);
+                        entry.preserve = Some(u.raw);
+                        entry.clear_face = true;
                     }
                 }
-                // 同名可能是不同人，提醒後再按一次才寫入（更新同一筆不提醒）。
+                // 同名可能是不同人，提醒後再按一次才寫入（同一筆位址不提醒）。
                 if let Some(n) = entry
                     .name
                     .as_deref()
@@ -936,7 +976,7 @@ impl App {
                     .filter(|n| !n.is_empty())
                 {
                     if let Some(u) = name_dup(&users, n) {
-                        let same_slot = is_update && entry.addr == Some(u.addr);
+                        let same_slot = entry.addr == Some(u.addr);
                         if !same_slot && self.pending_confirm.as_deref() != Some(uid_hex.as_str())
                         {
                             self.pending_confirm = Some(uid_hex);
@@ -954,6 +994,8 @@ impl App {
                 self.pending_confirm = None;
                 self.status_line = if is_update {
                     "確認無重複，正在更新人員 …".to_string()
+                } else if overwrite {
+                    format!("正在覆蓋位址 {}（清除人臉）…", entry.addr.unwrap_or(0))
                 } else {
                     "確認無重複，正在新增人員 …".to_string()
                 };
@@ -962,10 +1004,10 @@ impl App {
                 let port = self.edit_port.trim().parse().unwrap_or(1621);
                 Task::perform(
                     async move { Self::write_via_worker(&sync_tx, &ip, port, vec![entry]).await },
-                    Message::AddPersonDone,
+                    move |res| Message::AddPersonDone(is_update, res),
                 )
             }
-            Message::AddPersonDone(res) => {
+            Message::AddPersonDone(is_update, res) => {
                 self.people_busy = false;
                 self.pending_confirm = None;
                 self.delete_armed = false;
@@ -983,8 +1025,17 @@ impl App {
                     }
                 }
                 self.editing = None;
+                // 只有新增才自動上傳；更新仍走手動「上傳卡鐘」。
+                let added = if is_update {
+                    Vec::new()
+                } else {
+                    match &res {
+                        Ok(outcomes) => outcomes.clone(),
+                        Err(_) => Vec::new(),
+                    }
+                };
                 self.apply_write_results(res);
-                Task::none()
+                self.upload_added(&added)
             }
             Message::DeletePerson => {
                 let Some(editing) = self.editing.clone() else {
@@ -1158,6 +1209,10 @@ impl App {
             }
             Message::ImportDone(res) => {
                 self.people_busy = false;
+                let added = match &res {
+                    Ok((outcomes, _)) => outcomes.clone(),
+                    Err(_) => Vec::new(),
+                };
                 match res {
                     Ok((outcomes, skipped)) => {
                         for s in &skipped {
@@ -1167,7 +1222,7 @@ impl App {
                     }
                     Err(e) => self.apply_write_results(Err(e)),
                 }
-                Task::none()
+                self.upload_added(&added)
             }
             Message::ExportUsers => {
                 let ip = self.edit_punch_clock_ip.trim().to_string();
@@ -1592,7 +1647,7 @@ async fn read_via_worker(
             api_key: Some(key),
             agent_id,
             timeout_secs: 300,
-            auto_upload: false,
+            auto_sync: false,
             interval_minutes: 60,
         };
         let classroom = self.edit_classroom.trim().to_string();
@@ -1611,6 +1666,47 @@ async fn read_via_worker(
                 Self::cloud_via_worker(&sync_tx, ip, port, cfg, classroom, sync, force).await
             },
             Message::CloudDone,
+        )
+    }
+
+    /// 新增成功後把該筆人員以 force=true 上傳雲端。空姓名略過（force 會把雲端姓名清成空字串）。
+    fn upload_added(&mut self, outcomes: &[punch_writer::WriteOutcome]) -> Task<Message> {
+        let people = added_people(outcomes);
+        if people.is_empty() {
+            if outcomes.iter().any(|o| o.ok) {
+                self.push_people_log("未填姓名，略過雲端上傳".to_string());
+            }
+            return Task::none();
+        }
+        let endpoint = self.edit_cloud_endpoint.trim().to_string();
+        let key = self.edit_cloud_api_key.trim().to_string();
+        let agent_id = self.edit_cloud_agent_id.trim().to_string();
+        if endpoint.is_empty() || key.is_empty() || agent_id.is_empty() {
+            self.push_people_log("未設定雲端 Endpoint／API Key／Agent ID，略過上傳".to_string());
+            return Task::none();
+        }
+        let cfg = crate::config::CloudConfig {
+            endpoint_url: Some(endpoint),
+            api_key: Some(key),
+            agent_id,
+            timeout_secs: 60,
+            auto_sync: false,
+            interval_minutes: 60,
+        };
+        let classroom = self.edit_classroom.trim().to_string();
+        self.push_people_log(format!("正在上傳 {} 人至雲端 …", people.len()));
+        Task::perform(
+            async move {
+                let results = crate::cloud::upload(&cfg, &classroom, &people, true).await?;
+                let count = |s: &str| results.iter().filter(|r| r.status == s).count();
+                Ok::<String, String>(format!(
+                    "雲端上傳：新增 {}、更新 {}、未變更 {}",
+                    count("created"),
+                    count("updated"),
+                    count("unchanged")
+                ))
+            },
+            Message::PersonUploaded,
         )
     }
 
@@ -2019,8 +2115,8 @@ async fn read_via_worker(
             ]
             .spacing(8),
             row![
-                checkbox(self.auto_upload).on_toggle(Message::ToggleAutoUpload),
-                text("定時上傳"),
+                checkbox(self.auto_sync).on_toggle(Message::ToggleAutoSync),
+                text("定時同步卡鐘（上傳＋下載套用）"),
                 text("每"),
                 text_input("60", &self.edit_auto_interval)
                     .on_input(Message::EditAutoInterval)
@@ -2047,6 +2143,28 @@ async fn read_via_worker(
 // Helpers used by async Tasks
 // ---------------------------------------------------------------------------
 
+/// 只挑「寫入成功且有姓名」的筆數上傳雲端。
+fn added_people(outcomes: &[punch_writer::WriteOutcome]) -> Vec<crate::cloud::SnapshotUser> {
+    outcomes
+        .iter()
+        .filter(|o| o.ok)
+        .filter_map(|o| {
+            let name = o.name.as_deref()?.trim();
+            if name.is_empty() {
+                return None;
+            }
+            Some(crate::cloud::SnapshotUser {
+                addr: o.addr,
+                uid_hex: o.uid_hex.clone(),
+                name: Some(name.to_string()),
+                face: None,
+                face_sha256: None,
+                clear_face: o.clear_face,
+            })
+        })
+        .collect()
+}
+
 /// 監控頁單筆刷卡文字：有姓名時 `時間  姓名 (UID)  事件  來自 IP`。
 fn format_event(name: Option<&str>, time: &str, uid: &str, event: &str, ip: &str) -> String {
     match name {
@@ -2069,7 +2187,7 @@ async fn save_config(
     cloud_endpoint: String,
     cloud_api_key: String,
     cloud_agent_id: String,
-    auto_upload: bool,
+    auto_sync: bool,
     auto_interval: String,
 ) -> Result<(), String> {
     let mut cfg = external.write().await;
@@ -2118,7 +2236,7 @@ async fn save_config(
     if !cloud_agent_id.is_empty() {
         cfg.cloud.agent_id = cloud_agent_id;
     }
-    cfg.cloud.auto_upload = auto_upload;
+    cfg.cloud.auto_sync = auto_sync;
     if let Ok(v) = auto_interval.parse::<u64>() {
         cfg.cloud.interval_minutes = v.clamp(1, 1440);
     }
@@ -2171,6 +2289,47 @@ mod event_format_tests {
             format_event(None, "2026-11-08 08:01:23", "00000000FD6374F6", "M11", "192.168.1.127"),
             "2026-11-08 08:01:23  00000000FD6374F6  M11  來自 192.168.1.127"
         );
+    }
+}
+
+#[cfg(test)]
+mod added_people_tests {
+    use super::added_people;
+    use crate::punch_writer::WriteOutcome;
+
+    fn outcome(addr: u16, uid: &str, name: Option<&str>, ok: bool) -> WriteOutcome {
+        WriteOutcome {
+            addr,
+            uid_hex: uid.to_string(),
+            name: name.map(str::to_string),
+            ok,
+            detail: String::new(),
+            clear_face: false,
+        }
+    }
+
+    #[test]
+    fn keeps_only_successful_and_named() {
+        let outcomes = vec![
+            outcome(1, "AA", Some("王小明"), true),
+            outcome(2, "BB", None, true),
+            outcome(3, "CC", Some("   "), true),
+            outcome(4, "DD", Some("失敗"), false),
+        ];
+        let people = added_people(&outcomes);
+        assert_eq!(people.len(), 1);
+        assert_eq!(people[0].uid_hex, "AA");
+        assert_eq!(people[0].name.as_deref(), Some("王小明"));
+        assert!(people[0].face.is_none());
+        assert!(!people[0].clear_face);
+    }
+
+    #[test]
+    fn carries_clear_face_flag() {
+        let mut o = outcome(1, "AA", Some("王小明"), true);
+        o.clear_face = true;
+        let people = added_people(&[o]);
+        assert!(people[0].clear_face);
     }
 }
 

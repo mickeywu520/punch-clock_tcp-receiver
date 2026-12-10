@@ -144,6 +144,8 @@ pub struct PersonEntry {
     pub mode: AccessMode,
     /// 更新既有人員時保留的 87H 原記錄（PIN/到期日/群組等）；新增為 `None`。
     pub preserve: Option<[u8; 24]>,
+    /// true＝寫完姓名後清除該位址的人臉（新增同卡號強制覆蓋用）。
+    pub clear_face: bool,
 }
 
 /// 單筆寫入結果
@@ -154,6 +156,7 @@ pub struct WriteOutcome {
     pub name: Option<String>,
     pub ok: bool,
     pub detail: String,
+    pub clear_face: bool,
 }
 
 /// 87H 回讀到的一筆已註冊人員（不含姓名：姓名只能寫入、無法從 87H 回讀）。
@@ -1069,6 +1072,7 @@ pub async fn add_people(
                     name: ent.name.clone(),
                     ok: false,
                     detail: msg,
+                    clear_face: ent.clear_face,
                 });
                 continue;
             }
@@ -1088,6 +1092,7 @@ pub async fn add_people(
                         name: ent.name.clone(),
                         ok: false,
                         detail: format!("掃描空位失敗（起始 位址{next_addr}）：{msg}"),
+                        clear_face: ent.clear_face,
                     });
                     continue;
                 }
@@ -1172,12 +1177,39 @@ pub async fn add_people(
             }
         }
 
+        // 新增同卡號強制覆蓋：清除該位址既有的人臉。0x05＝本來就沒臉，視為完成。
+        if ok && ent.clear_face {
+            let fpkt = build_short(did, CMD_FACE, &build_face_delete_data(addr));
+            match conn.request(&fpkt, OP_TIMEOUT).await {
+                Ok(r) if r.cmd == ECHO_ACK || r.cmd == ECHO_NACK => {
+                    debug!(addr, echo = r.cmd, "write: 8FH 0x32 清除人臉");
+                }
+                Ok(r) => {
+                    let note = format!("人臉未清除：{} (0x{:02X})", echo_name(r.cmd), r.cmd);
+                    detail = if detail.is_empty() {
+                        note
+                    } else {
+                        format!("{detail}；{note}")
+                    };
+                }
+                Err(e) => {
+                    let note = format!("人臉清除失敗：{e}");
+                    detail = if detail.is_empty() {
+                        note
+                    } else {
+                        format!("{detail}；{note}")
+                    };
+                }
+            }
+        }
+
         let outcome = WriteOutcome {
             addr,
             uid_hex: uid_hex.clone(),
             name: ent.name,
             ok,
             detail: detail.clone(),
+            clear_face: ent.clear_face,
         };
         info!(addr = outcome.addr, uid = %outcome.uid_hex, ok = outcome.ok, detail = %outcome.detail, "write: 單筆結果");
         results.push(outcome);
@@ -1333,6 +1365,7 @@ pub fn parse_csv(bytes: &[u8]) -> Result<Vec<PersonEntry>, String> {
             addr: None,
             mode: AccessMode::Card,
             preserve: None,
+            clear_face: false,
         });
     }
     if entries.is_empty() {
@@ -1719,6 +1752,7 @@ mod tests {
                 addr: None,
                 mode: AccessMode::Card,
                 preserve: None,
+                clear_face: false,
             },
             PersonEntry {
                 card_spec: "0000000000000001".to_string(),
@@ -1726,6 +1760,7 @@ mod tests {
                 addr: None,
                 mode: AccessMode::Card,
                 preserve: None,
+                clear_face: false,
             },
             PersonEntry {
                 card_spec: "0:1".to_string(), // 同批次重複
@@ -1733,6 +1768,7 @@ mod tests {
                 addr: None,
                 mode: AccessMode::Card,
                 preserve: None,
+                clear_face: false,
             },
         ];
         let (kept, skipped) = filter_new_entries(entries, &existing);

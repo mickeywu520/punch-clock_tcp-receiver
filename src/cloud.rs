@@ -18,6 +18,8 @@ pub struct SnapshotUser {
     pub name: Option<String>,
     pub face: Option<Vec<u8>>,
     pub face_sha256: Option<String>,
+    /// true＝上傳時一併清除雲端人臉（新增同卡號強制覆蓋用）。
+    pub clear_face: bool,
 }
 
 #[derive(Serialize)]
@@ -26,6 +28,8 @@ struct UploadPerson {
     name: String,
     face_b64: Option<String>,
     source: String,
+    /// true＝清掉雲端既有的人臉（新增同卡號覆蓋；一般上傳固定 false）。
+    clear_face: bool,
 }
 
 #[derive(Serialize)]
@@ -172,6 +176,7 @@ pub async fn snapshot(ip: &str, port: u16) -> Result<Vec<SnapshotUser>, String> 
             name: u.name,
             face,
             face_sha256,
+            clear_face: false,
         });
     }
     Ok(out)
@@ -192,6 +197,7 @@ pub async fn upload(
             name: u.name.clone().unwrap_or_default(),
             face_b64: u.face.as_ref().map(|b| STANDARD.encode(b)),
             source: "clock".to_string(),
+            clear_face: u.clear_face,
         })
         .collect();
     let body = UploadBody {
@@ -279,6 +285,7 @@ pub async fn apply(
                 addr: None,
                 mode: AccessMode::Card,
                 preserve: None,
+                clear_face: false,
             });
             if let Some(b64) = &p.face_b64 {
                 new_faces.push((p.card_uid.clone(), b64.clone(), p.face_sha256.clone()));
