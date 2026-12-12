@@ -35,6 +35,7 @@ pub const CMD_SET_USER_APB: u8 = 0x83; // 同上（含 anti-pass-back）
 pub const CMD_WRITE_ALIAS: u8 = 0x2E; // 寫入姓名
 pub const CMD_READ_ALIAS: u8 = 0x2E; // 回讀姓名（同一指令，靠封包長度區分讀/寫）
 pub const CMD_READ_USER: u8 = 0x87; // 回讀人員
+const CMD_GET_PARAM: u8 = 0x12; // 讀取控制器參數（sub code 15H＝已註冊人數）
 pub const CMD_READ_RTC: u8 = 0x24; // 讀取時間＋韌體版本（連線暖身用）
 pub const CMD_ERASE_USER: u8 = 0x85; // 刪除人員（位址區間）
 pub const CMD_FACE: u8 = 0x8F; // 人臉模板
@@ -86,7 +87,9 @@ pub fn is_terminal(cmd: u8) -> bool {
 
 const OP_TIMEOUT: Duration = Duration::from_secs(3);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
-const MAX_AUTO_SCAN: u16 = 300;
+// 卡鐘（含最低階機型）可註冊至 16000 人；掃描窗需覆蓋整個人員位址空間。
+// 由小到大找第一個空位，實務上填到哪就掃到哪，不會每次掃滿。
+const MAX_AUTO_SCAN: u16 = 0x3FFF;
 
 /// 通行模式（Mode byte 8.19：bit7~6）
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -584,6 +587,7 @@ async fn find_free_addr(
     let mut batch: u16 = READ_BATCH as u16;
     let end = start.saturating_add(MAX_AUTO_SCAN);
     while addr < end {
+        crate::progress::set(format!("尋找空位：位址 {addr}"));
         let mut data = Vec::with_capacity(3);
         data.extend_from_slice(&addr.to_be_bytes());
         data.push(batch as u8);
@@ -736,17 +740,39 @@ async fn read_aliases(
     Ok(out)
 }
 
+fn parse_available_users(data: &[u8]) -> Result<u32, String> {
+    if data.len() < 5 {
+        return Err(format!("12H/15H 回覆長度不足（{} bytes）", data.len()));
+    }
+    Ok(u32::from_be_bytes([data[1], data[2], data[3], data[4]]))
+}
+
+/// 12H sub 15H：目前註冊人數（實機 AR-821EFv5 驗證；格式見 protocol §2.2.14）。
+pub async fn available_users(ip: &str, port: u16, did: u8) -> Result<u32, String> {
+    let mut conn = Conn::open(ip, port).await?;
+    warm_up(&mut conn, did, OP_TIMEOUT).await?;
+    let r = conn
+        .request(&build_short(did, CMD_GET_PARAM, &[0x15]), OP_TIMEOUT)
+        .await?;
+    if r.cmd != CMD_DATA {
+        return Err(format!("12H/15H 未取得資料（echo 0x{:02X}）", r.cmd));
+    }
+    parse_available_users(&r.data)
+}
+
 /// 87H 全範圍回讀已註冊人員（唯讀）。每批最多 10 筆；回覆截斷時自動降為逐筆。
 /// 遇到 NACK（0x05）視為表格結束並停止。
+/// `want`：12H/15H 回報的目前已註冊人數，讀滿即提前結束（避免掃完整個 16383 位址空間）。
 pub async fn read_users(
     ip: &str,
     port: u16,
     did: u8,
     start: u16,
     end: u16,
+    want: Option<usize>,
 ) -> Result<Vec<ReadUser>, String> {
-    if start == 0 || end < start || end.saturating_sub(start) > 0x0FFF {
-        return Err(format!("無效的掃描範圍 {start}~{end}（需為 1..=2049 且 start<=end）"));
+    if start == 0 || end < start || end.saturating_sub(start) > 0x3FFF {
+        return Err(format!("無效的掃描範圍 {start}~{end}（需為 1..=16384 且 start<=end）"));
     }
     info!(ip, port, start, end, "read: 開始回讀已註冊人員");
     let mut conn = Conn::open(ip, port).await?;
@@ -755,6 +781,7 @@ pub async fn read_users(
     let mut addr = start;
     let mut batch: u16 = READ_BATCH as u16;
     while addr <= end {
+        crate::progress::set(format!("讀取卡鐘 位址 {addr}/{end}"));
         batch = batch.min(end - addr + 1);
         let mut data = Vec::with_capacity(3);
         data.extend_from_slice(&addr.to_be_bytes());
@@ -804,7 +831,15 @@ pub async fn read_users(
                         users.push(u);
                     }
                 }
-                addr = addr.saturating_add(full as u16);
+                if want.map_or(false, |w| users.len() >= w) {
+                    debug!(found = users.len(), "read: 已讀滿 15H 回報人數，提前結束");
+                    break;
+                }
+                // 尾端批次可能只回覆 1 byte（0 筆）：必須照樣前進，否則會在同一批無限重送。
+                if full == 0 {
+                    debug!(addr, "read: 87H 回覆 0 筆，跳過此批");
+                }
+                addr = addr.saturating_add((full as u16).max(1).min(batch.max(1)));
             }
             ECHO_NACK => {
                 debug!(addr, "read: 87H NACK，視為表格結束");
@@ -1053,14 +1088,16 @@ pub async fn add_people(
     if entries.is_empty() {
         return Ok(Vec::new());
     }
-    info!(ip, port, n = entries.len(), "write: 開始人員寫入");
+    let total = entries.len();
+    info!(ip, port, n = total, "write: 開始人員寫入");
     let mut conn = Conn::open(ip, port).await?;
     info!(ip, port, "write: 已連線，準備寫入");
     warm_up(&mut conn, did, OP_TIMEOUT).await?;
     let mut next_addr: u16 = 1;
     let mut results = Vec::with_capacity(entries.len());
 
-    for ent in entries {
+    for (idx, ent) in entries.into_iter().enumerate() {
+        crate::progress::set(format!("寫入卡鐘 {}/{}", idx + 1, total));
         // 解析卡號
         let uid = match card_spec_to_uid_bytes(&ent.card_spec) {
             Ok(u) => u,
@@ -1408,6 +1445,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn available_users_parse_real_reply() {
+        // 實機 12H/15H 回覆 data：01 00 00 01 65 → 357 人
+        assert_eq!(
+            parse_available_users(&[0x01, 0x00, 0x00, 0x01, 0x65]).unwrap(),
+            357
+        );
+        assert!(parse_available_users(&[0x01, 0x00]).is_err());
+    }
+
+    #[test]
     fn checksum_poll_vector() {
         // 官方範例：7E 04 01 18 E6 FF
         let pkt = build_short(1, 0x18, &[]);
@@ -1636,7 +1683,7 @@ mod tests {
             .build()
             .unwrap();
         let err = rt
-            .block_on(read_users("192.0.2.1", 1621, 1, 0, 10))
+            .block_on(read_users("192.0.2.1", 1621, 1, 0, 10, None))
             .unwrap_err();
         assert!(err.contains("無效的掃描範圍"));
     }

@@ -199,6 +199,8 @@ pub enum Message {
     EditCloudAgentId(String),
     ToggleAutoSync(bool),
     EditAutoInterval(String),
+    /// 開機自動啟動（直接寫 Windows 登錄檔，不用按儲存）。
+    ToggleAutostart(bool),
     ToggleForceUpload(bool),
     CloudUpload,
     CloudSync,
@@ -291,6 +293,8 @@ struct App {
     edit_cloud_agent_id: String,
     auto_sync: bool,
     edit_auto_interval: String,
+    /// 目前是否已設定開機自動啟動（以 Windows 登錄檔為準）。
+    autostart: bool,
     last_auto_sync: Instant,
     /// 定時同步進行中：完成前不再觸發下一輪（同步比間隔久時防無限循環）。
     auto_sync_running: bool,
@@ -441,6 +445,7 @@ impl App {
             edit_auto_interval: flags.initial.cloud_auto_interval,
             last_auto_sync: Instant::now(),
             auto_sync_running: false,
+            autostart: crate::autostart::is_enabled(),
             force_upload: false,
             status_line: flags.initial.status_line,
             test_status: None,
@@ -492,6 +497,14 @@ impl App {
         match message {
             Message::Tick => {
                 let mut task = self.drain_events();
+                // 操作進行中顯示 worker 回報的進度（寫入/同步的筆數或位址）。
+                if self.people_busy {
+                    if let Some(p) = crate::progress::get() {
+                        self.status_line = p;
+                    }
+                } else {
+                    crate::progress::clear();
+                }
                 if let Some(cmd) = tray::poll_tray() {
                     task = task.chain(self.handle_tray(cmd));
                 }
@@ -627,6 +640,20 @@ impl App {
             }
             Message::EditAutoInterval(s) => {
                 self.edit_auto_interval = s;
+                Task::none()
+            }
+            Message::ToggleAutostart(v) => {
+                match crate::autostart::set(v) {
+                    Ok(()) => {
+                        self.autostart = v;
+                        self.status_line = if v {
+                            "已設定開機（登入 Windows 後）自動啟動。".to_string()
+                        } else {
+                            "已取消開機自動啟動。".to_string()
+                        };
+                    }
+                    Err(e) => self.status_line = e,
+                }
                 Task::none()
             }
             Message::ToggleForceUpload(v) => {
@@ -1579,13 +1606,13 @@ async fn read_people_with_faces_via_worker(
             ip: ip.to_string(),
             port,
             start: 1,
-            end: 0x800,
+            end: 0x3FFF,
             reply,
         })
         .map_err(|_| "同步 worker 已結束".to_string())?;
-    tokio::time::timeout(Duration::from_secs(600), rx)
+    tokio::time::timeout(Duration::from_secs(1800), rx)
         .await
-        .map_err(|_| "等待人員／人臉回讀逾時（600 秒）".to_string())?
+        .map_err(|_| "等待人員／人臉回讀逾時（1800 秒）".to_string())?
         .map_err(|_| "同步 worker 未回應".to_string())?
 }
 
@@ -1601,14 +1628,14 @@ async fn read_via_worker(
             ip: ip.to_string(),
             port,
             start: 1,
-            // shortcut: 只掃 1..=2048；容量更大的機型需調高，否則偵測不到後段卡號。
-            end: 0x800,
+            // 12H/15H 讀滿回報人數即停，範圍上限對應容量模式 16384（位址 16383）。
+            end: 0x3FFF,
             reply,
         })
         .map_err(|_| "同步 worker 已結束".to_string())?;
-    tokio::time::timeout(Duration::from_secs(300), rx)
+    tokio::time::timeout(Duration::from_secs(1800), rx)
         .await
-        .map_err(|_| "等待卡鐘回讀逾時（300 秒）".to_string())?
+        .map_err(|_| "等待卡鐘回讀逾時（1800 秒）".to_string())?
         .map_err(|_| "同步 worker 未回應回讀結果".to_string())?
 }
 
@@ -2122,6 +2149,11 @@ async fn read_via_worker(
                     .on_input(Message::EditAutoInterval)
                     .width(Length::Fixed(80.0)),
                 text("分鐘（預設不啟用）"),
+            ]
+            .spacing(8),
+            row![
+                checkbox(self.autostart).on_toggle(Message::ToggleAutostart),
+                text("開機自動啟動（登入 Windows 後自動開啟本程式；勾選後立即生效）"),
             ]
             .spacing(8),
             button("儲存設定（寫入 config.json）").on_press(Message::Save),

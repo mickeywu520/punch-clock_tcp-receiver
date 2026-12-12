@@ -459,7 +459,12 @@ async fn manage_session(
                 Some(ClockSyncCmd::ReadUsers { ip, port, start, end, reply }) => {
                     info!(%ip, port, start, end, "read: worker 接手回讀，先釋放 session");
                     drop(stream);
-                    let res = crate::punch_writer::read_users(&ip, port, 1, start, end).await;
+                    let want = crate::punch_writer::available_users(&ip, port, 1)
+                        .await
+                        .ok()
+                        .map(|n| n as usize);
+                    let res =
+                        crate::punch_writer::read_users(&ip, port, 1, start, end, want).await;
                     info!(
                         ok = matches!(res, Ok(_)),
                         "read: worker 回讀結束，回傳結果給 UI",
@@ -527,7 +532,11 @@ async fn read_users_oneshot(
     reply: tokio::sync::oneshot::Sender<Result<Vec<crate::punch_writer::ReadUser>, String>>,
 ) {
     info!(%ip, port, start, end, "read: worker（無 session）直接一次性回讀");
-    let res = crate::punch_writer::read_users(ip, port, 1, start, end).await;
+    let want = crate::punch_writer::available_users(ip, port, 1)
+        .await
+        .ok()
+        .map(|n| n as usize);
+    let res = crate::punch_writer::read_users(ip, port, 1, start, end, want).await;
     let _ = reply.send(res);
 }
 
@@ -554,9 +563,15 @@ async fn read_people_with_faces_oneshot(
     >,
 ) {
     let res = async {
-        let users = crate::punch_writer::read_users(ip, port, 1, start, end).await?;
+        let want = crate::punch_writer::available_users(ip, port, 1)
+            .await
+            .ok()
+            .map(|n| n as usize);
+        let users = crate::punch_writer::read_users(ip, port, 1, start, end, want).await?;
         let mut out = Vec::with_capacity(users.len());
-        for u in users {
+        let total = users.len();
+        for (i, u) in users.into_iter().enumerate() {
+            crate::progress::set(format!("讀取人臉 {}/{total}", i + 1));
             let has = crate::punch_writer::has_face(ip, port, 1, u.addr).await;
             out.push((u, has));
         }

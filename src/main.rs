@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 
+mod autostart;
 mod cloud;
 mod config;
 mod dedup;
@@ -7,6 +8,7 @@ mod forwarder;
 mod function_codes;
 mod model;
 mod parser;
+mod progress;
 mod punch_writer;
 mod server;
 mod tray;
@@ -27,13 +29,36 @@ use forwarder::{Delivery, Target};
 use model::GcpPunchEvent;
 use ui::{UiBus, UiEvent};
 
-fn main() -> anyhow::Result<()> {
+fn main() {
+    if let Err(e) = run() {
+        // 沒有主控台（windows_subsystem），啟動失敗時留下檔案才查得出來。
+        let dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+            .unwrap_or_default()
+            .join("logs");
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::write(dir.join("startup-error.log"), format!("{e:?}\n"));
+        std::process::exit(1);
+    }
+}
+
+fn run() -> anyhow::Result<()> {
     // wgpu's DX12 backend segfaults (0xC0000005) during adapter enumeration on
     // multi-GPU machines (RTX + AMD + Basic Render Driver). Force the GL
     // backend by default on Windows unless the caller set WGPU_BACKEND.
     #[cfg(target_os = "windows")]
     if std::env::var_os("WGPU_BACKEND").is_none() {
         std::env::set_var("WGPU_BACKEND", "gl");
+    }
+
+    // 由 Run 登錄值啟動時工作目錄是 C:\Windows\System32，./spool、logs、config.json
+    // 都會寫不進去（程式靜默結束）。一律以 exe 所在目錄為工作目錄。
+    if let Some(dir) = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+    {
+        let _ = std::env::set_current_dir(dir);
     }
 
     if !ensure_single_instance() {
