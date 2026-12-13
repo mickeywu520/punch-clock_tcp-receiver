@@ -1275,6 +1275,13 @@ impl App {
                     return Task::none();
                 }
                 self.pending_export = users;
+                // 讀取已完成：先關掉 Loading 遮罩再跳存檔視窗，避免遮罩停在舊進度。
+                self.people_busy = false;
+                crate::progress::clear();
+                self.status_line = format!(
+                    "讀取完成 {} 人，請選擇存檔位置…",
+                    self.pending_export.len()
+                );
                 Task::perform(
                     async move {
                         rfd::AsyncFileDialog::new()

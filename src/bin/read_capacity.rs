@@ -10,6 +10,8 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::time::Duration;
 
+use sha2::{Digest, Sha256};
+
 fn checksum(body: &[u8]) -> (u8, u8) {
     let mut xor = 0xFFu8;
     for b in body {
@@ -88,11 +90,23 @@ fn read_packet(stream: &mut TcpStream) -> Result<Vec<u8>, String> {
     }
 }
 
-fn show(label: &str, tx: &[u8], rx: Result<Vec<u8>, String>) {
+/// 這次探測要解讀哪一種回覆。
+#[derive(Clone, Copy)]
+enum Kind {
+    Plain,
+    Face,
+    User(u16),
+    Alias(u16),
+}
+
+fn show(label: &str, tx: &[u8], rx: Result<Vec<u8>, String>) -> Option<Vec<u8>> {
     println!("[{label}]");
     println!("  tx: {}", hex(tx));
     match rx {
-        Err(e) => println!("  rx: <{e}>"),
+        Err(e) => {
+            println!("  rx: <{e}>");
+            None
+        }
         Ok(raw) => {
             println!("  rx: {}  ({} bytes)", hex(&raw), raw.len());
             let (did, cmd, data) = if raw[0] == 0x7E && raw.len() >= 5 {
@@ -115,9 +129,132 @@ fn show(label: &str, tx: &[u8], rx: Result<Vec<u8>, String>) {
                 let n = u16::from_be_bytes([data[data.len() - 2], data[data.len() - 1]]);
                 println!("  -> face template count = {n}");
             }
+            println!();
+            Some(data.to_vec())
         }
     }
-    println!();
+}
+
+/// 87H 單筆：回覆為 `Source(1) + 24 bytes`（沒有 Source 時直接 24 bytes）。
+fn print_user(addr: u16, data: &[u8]) {
+    let rec = if data.len() >= 25 && (data.len() - 1) % 24 == 0 {
+        &data[1..25]
+    } else if data.len() >= 24 {
+        &data[..24]
+    } else {
+        println!("  -> addr {addr}: 沒有人員資料（回覆 {} bytes）\n", data.len());
+        return;
+    };
+    let uid = &rec[0..8];
+    if uid.iter().all(|&b| b == 0xFF) {
+        println!("  -> addr {addr}: 空位（UID 全 FF）\n");
+        return;
+    }
+    let site = u16::from_be_bytes([uid[4], uid[5]]);
+    let card = u16::from_be_bytes([uid[6], uid[7]]);
+    println!(
+        "  -> addr {addr}: uid={} site:card={site}:{card} mode=0x{:02X} zone={} g1={} g2={} expire=20{:02}-{:02}-{:02}\n",
+        hex(uid),
+        rec[12],
+        rec[13],
+        rec[14],
+        rec[15],
+        rec[16],
+        rec[17],
+        rec[18]
+    );
+}
+
+/// 2EH 單筆姓名：16 bytes Big5，`00` 或全 `FF` 代表沒有姓名。
+fn print_alias(addr: u16, data: &[u8]) {
+    if data.is_empty() {
+        println!("  -> addr {addr}: 姓名回覆空\n");
+        return;
+    }
+    let rec = &data[..data.len().min(16)];
+    let end = rec.iter().position(|&b| b == 0).unwrap_or(rec.len());
+    let slice = &rec[..end];
+    if slice.is_empty() || slice.iter().all(|&b| b == 0xFF) {
+        println!("  -> addr {addr}: 姓名 = (空)  raw={}\n", hex(rec));
+        return;
+    }
+    let (text, _, _) = encoding_rs::BIG5.decode(slice);
+    println!(
+        "  -> addr {addr}: 姓名 = \"{}\"  raw={}\n",
+        text.trim(),
+        hex(slice)
+    );
+}
+
+/// 送一個指令並回傳 `(cmd, data)`。
+fn request(stream: &mut TcpStream, tx: &[u8]) -> Result<(u8, Vec<u8>), String> {
+    stream.write_all(tx).map_err(|e| e.to_string())?;
+    let raw = read_packet(stream)?;
+    if raw[0] == 0x7E && raw.len() >= 5 {
+        Ok((raw[3], raw[4..raw.len() - 2].to_vec()))
+    } else if raw.len() >= 8 {
+        Ok((raw[7], raw[8..raw.len() - 2].to_vec()))
+    } else {
+        Err(format!("short reply: {}", hex(&raw)))
+    }
+}
+
+/// 開新連線並暖機（8FH 不能是新連線的第一道指令）。
+fn fresh(host: &str, port: u16, did: u8, timeout: Duration) -> Result<TcpStream, String> {
+    let mut s = TcpStream::connect((host, port)).map_err(|e| e.to_string())?;
+    let _ = s.set_read_timeout(Some(timeout));
+    let _ = s.set_write_timeout(Some(timeout));
+    request(&mut s, &build_short(did, 0x24, &[]))?;
+    Ok(s)
+}
+
+/// 單一位址讀完整 784 bytes 人臉模板並印 SHA-256（用來比對雲端與卡鐘的模板）。
+/// 每段都重開連線：卡鐘在連續未回應的 8FH 之後會把連線踢掉（os error 10054）。
+fn face_hash(host: &str, port: u16, did: u8, timeout: Duration, addr: u16) {
+    println!("[face hash addr {addr}]");
+    let mut out = Vec::with_capacity(784);
+    for (offset, size) in [(0u16, 200u16), (200, 200), (400, 200), (600, 184)] {
+        let mut chunk: Option<Vec<u8>> = None;
+        for attempt in 1..=2 {
+            let mut data = vec![0x33u8];
+            data.extend_from_slice(&(addr as u32).to_be_bytes());
+            data.extend_from_slice(&offset.to_be_bytes());
+            data.extend_from_slice(&size.to_be_bytes());
+            let r = fresh(host, port, did, timeout)
+                .and_then(|mut s| request(&mut s, &build_large(did, 0x8F, &data)));
+            match r {
+                Ok((0x03, d)) if d.len() > 1 => {
+                    chunk = Some(d);
+                    break;
+                }
+                Ok((cmd, _)) => {
+                    println!("  offset {offset}: echo 0x{cmd:02X}（此位址沒臉）\n");
+                    return;
+                }
+                Err(e) => {
+                    if attempt == 2 {
+                        println!("  offset {offset}: {e}\n");
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+            }
+        }
+        let Some(d) = chunk else { return };
+        let body = &d[1..];
+        if body.len() < size as usize {
+            println!("  offset {offset}: short {} < {size}\n", body.len());
+            return;
+        }
+        out.extend_from_slice(&body[..size as usize]);
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let digest = Sha256::digest(&out);
+    println!(
+        "  bytes={} sha256={}\n",
+        out.len(),
+        digest.iter().map(|b| format!("{b:02x}")).collect::<String>()
+    );
 }
 
 fn main() {
@@ -127,6 +264,7 @@ fn main() {
     let mut timeout: u64 = 3;
     let mut raws: Vec<(u8, Vec<u8>)> = Vec::new();
     let mut face_addrs: Vec<u16> = Vec::new();
+    let mut hash_addrs: Vec<u16> = Vec::new();
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
@@ -168,8 +306,12 @@ fn main() {
                 face_addrs.push(val().parse().unwrap_or(0));
                 i += 2;
             }
+            "--face-hash" => {
+                hash_addrs.push(val().parse().unwrap_or(0));
+                i += 2;
+            }
             "-h" | "--help" => {
-                println!("read_capacity.exe [--host IP] [--port N] [--did N] [--timeout SECS] [--addr N]... [--raw CMD:HEXDATA]");
+                println!("read_capacity.exe [--host IP] [--port N] [--did N] [--timeout SECS] [--addr N]... [--face-hash N]... [--raw CMD:HEXDATA]");
                 return;
             }
             other => {
@@ -200,24 +342,32 @@ fn main() {
         .and_then(|_| read_packet(&mut stream));
     show("warm-up 24H (read RTC/version)", &warm, warm_rx);
 
-    let mut queue: Vec<(String, u8, Vec<u8>, bool)> = vec![
-        ("12H sub 15 (available users)".to_string(), 0x12, vec![0x15], false),
-        ("12H sub 15 + 00".to_string(), 0x12, vec![0x15, 0x00], false),
-        ("12H sub 19 (known-good baseline)".to_string(), 0x12, vec![0x19], false),
-        ("15H no data".to_string(), 0x15, vec![], false),
-        ("15H data 00".to_string(), 0x15, vec![0x00], false),
-        ("12H no data".to_string(), 0x12, vec![], false),
+    let mut queue: Vec<(String, u8, Vec<u8>, bool, Kind)> = vec![
+        (
+            "12H sub 15 (available users)".to_string(),
+            0x12,
+            vec![0x15],
+            false,
+            Kind::Plain,
+        ),
+        ("12H sub 15 + 00".to_string(), 0x12, vec![0x15, 0x00], false, Kind::Plain),
+        ("12H sub 19 (known-good baseline)".to_string(), 0x12, vec![0x19], false, Kind::Plain),
+        ("15H no data".to_string(), 0x15, vec![], false, Kind::Plain),
+        ("15H data 00".to_string(), 0x15, vec![0x00], false, Kind::Plain),
+        ("12H no data".to_string(), 0x12, vec![], false, Kind::Plain),
         (
             "8F 31 total faces (addr FFFFFFFF)".to_string(),
             0x8F,
             vec![0x31, 0xFF, 0xFF, 0xFF, 0xFF],
             true,
+            Kind::Face,
         ),
         (
             "8F 21 total (doc example; may be fingerprint)".to_string(),
             0x8F,
             vec![0x21, 0xFF, 0xFF, 0xFF, 0xFF],
             true,
+            Kind::Face,
         ),
     ];
     let mut addrs = vec![1u16];
@@ -227,24 +377,41 @@ fn main() {
         }
     }
     for a in addrs {
+        let hi = (a >> 8) as u8;
+        let lo = a as u8;
+        queue.push((
+            format!("87H 人員資料 addr {a}"),
+            0x87,
+            vec![hi, lo, 0x01],
+            false,
+            Kind::User(a),
+        ));
+        queue.push((
+            format!("2EH 姓名 addr {a}"),
+            0x2E,
+            vec![0x00, hi, lo, 0x01],
+            false,
+            Kind::Alias(a),
+        ));
         queue.push((
             format!("8F 31 face count for addr {a}"),
             0x8F,
-            vec![0x31, 0, 0, (a >> 8) as u8, a as u8],
+            vec![0x31, 0, 0, hi, lo],
             true,
+            Kind::Face,
         ));
     }
     for (c, d) in raws {
-        queue.push((format!("raw {c:02X} {}", hex(&d)), c, d, false));
+        queue.push((format!("raw {c:02X} {}", hex(&d)), c, d, false, Kind::Plain));
     }
 
-    for (label, cmd, data, large) in queue {
+    for (label, cmd, data, large, kind) in queue {
         let tx = if large {
             build_large(did, cmd, &data)
         } else {
             build_short(did, cmd, &data)
         };
-        let rx = stream
+        let mut rx = stream
             .write_all(&tx)
             .map_err(|e| e.to_string())
             .and_then(|_| read_packet(&mut stream));
@@ -252,26 +419,35 @@ fn main() {
             if e.contains("closed") {
                 // Reconnect once and retry this probe.
                 println!("  (connection closed, reconnecting)\n");
-                match TcpStream::connect(&addr) {
+                rx = match TcpStream::connect(&addr) {
                     Ok(s) => {
                         let _ = s.set_read_timeout(Some(rt));
                         let _ = s.set_write_timeout(Some(rt));
                         stream = s;
-                        let retry = stream
+                        stream
                             .write_all(&tx)
                             .map_err(|e| e.to_string())
-                            .and_then(|_| read_packet(&mut stream));
-                        show(&label, &tx, retry);
-                        continue;
+                            .and_then(|_| read_packet(&mut stream))
                     }
-                    Err(e) => {
-                        show(&label, &tx, Err(format!("reconnect failed: {e}")));
-                        continue;
-                    }
-                }
+                    Err(e) => Err(format!("reconnect failed: {e}")),
+                };
             }
         }
-        show(&label, &tx, rx);
+        if let Some(decoded) = show(&label, &tx, rx) {
+            match kind {
+                Kind::User(a) => print_user(a, &decoded),
+                Kind::Alias(a) => print_alias(a, &decoded),
+                Kind::Plain | Kind::Face => {}
+            }
+        }
+    }
+
+    // 卡鐘一次只收一條連線：先關掉前面那條，否則新連線會被立刻關閉。
+    drop(stream);
+    std::thread::sleep(Duration::from_millis(300));
+
+    for a in hash_addrs {
+        face_hash(&host, port, did, rt, a);
     }
 
     println!("done (read-only, nothing was written to the clock)");

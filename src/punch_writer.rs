@@ -577,6 +577,10 @@ fn is_empty_record(rec: &[u8]) -> bool {
 /// 過大回應會被截斷（或部分機型直接關閉連線），故每批固定 10 筆。
 const READ_BATCH: u8 = 10;
 
+/// 87H 沒有明確的表格結束標記：靠 12H/15H 的人數收尾，但那個數字不一定等於實際筆數
+/// （中和回 593、實際 589），所以連續 200 個位址都是空的也視為結束。
+const MAX_EMPTY_BATCHES: u32 = 20;
+
 /// 87H 從 `start` 找下一個空位（每次讀一至多筆，掃到 `start+MAX_AUTO_SCAN`）。
 async fn find_free_addr(
     conn: &mut Conn,
@@ -779,6 +783,7 @@ pub async fn read_users(
     warm_up(&mut conn, did, OP_TIMEOUT).await?;
     let mut users = Vec::new();
     let mut addr = start;
+    let mut empty_batches: u32 = 0;
     let mut batch: u16 = READ_BATCH as u16;
     while addr <= end {
         crate::progress::set(format!("讀取卡鐘 位址 {addr}/{end}"));
@@ -791,8 +796,14 @@ pub async fn read_users(
         let r = conn.request(&pkt, OP_TIMEOUT).await?;
         match r.cmd {
             CMD_DATA => {
+                let found_before = users.len();
                 if r.data.is_empty() {
                     addr = addr.saturating_add(batch);
+                    empty_batches += 1;
+                    if empty_batches >= MAX_EMPTY_BATCHES {
+                        debug!(addr, "read: 連續空位，視為表格結束");
+                        break;
+                    }
                     continue;
                 }
                 let len = r.data.len().saturating_sub(1);
@@ -838,6 +849,15 @@ pub async fn read_users(
                 // 尾端批次可能只回覆 1 byte（0 筆）：必須照樣前進，否則會在同一批無限重送。
                 if full == 0 {
                     debug!(addr, "read: 87H 回覆 0 筆，跳過此批");
+                }
+                if users.len() > found_before {
+                    empty_batches = 0;
+                } else {
+                    empty_batches += 1;
+                }
+                if empty_batches >= MAX_EMPTY_BATCHES {
+                    debug!(addr, empty_batches, "read: 連續空位，視為表格結束");
+                    break;
                 }
                 addr = addr.saturating_add((full as u16).max(1).min(batch.max(1)));
             }
