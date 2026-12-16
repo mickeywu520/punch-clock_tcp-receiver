@@ -236,7 +236,11 @@ pub enum Message {
     DeletePerson,
     /// 直接刪除清單中的某一列（需按兩次確認）。
     DeleteRow(u16),
-    DeleteDone(u16, Result<String, String>),
+    DeleteDone(u16, String, String, Result<String, String>),
+    /// 刪除卡鐘人員成功後，詢問是否同步刪除雲端名冊。
+    CloudDeleteConfirm,
+    CloudDeleteDismiss,
+    CloudDeleteDone(Result<(), String>),
     /// 重新整理已註冊人員清單。
     RefreshPeople,
     PeopleLoaded(Result<Vec<(punch_writer::ReadUser, bool)>, String>),
@@ -333,6 +337,8 @@ struct App {
     delete_armed: bool,
     /// 清單列刪除二次確認：記住已按第一次的位址。
     row_delete: Option<u16>,
+    /// 等待操作者決定是否同步刪除雲端名冊：(card_uid, 姓名)。
+    cloud_delete_prompt: Option<(String, String)>,
     /// 卡鐘重開機二次確認。
     reboot_armed: bool,
 
@@ -469,6 +475,7 @@ impl App {
             editing: None,
             delete_armed: false,
             row_delete: None,
+            cloud_delete_prompt: None,
             reboot_armed: false,
             tray: None,
             window_id: None,
@@ -1085,16 +1092,19 @@ impl App {
                 }
                 let port = self.edit_port.trim().parse().unwrap_or(1621);
                 let addr = editing.addr;
+                let uid = editing.uid_hex.clone();
+                let name = editing.name.clone().unwrap_or_default();
                 self.people_busy = true;
                 self.delete_armed = false;
+                self.cloud_delete_prompt = None;
                 self.status_line = format!("正在刪除位址 {addr} …");
                 let sync_tx = self.clock_sync_tx.clone();
                 Task::perform(
                     async move {
                         let res = Self::delete_via_worker(&sync_tx, &ip, port, addr).await;
-                        (addr, res)
+                        (addr, uid, name, res)
                     },
-                    |(addr, res)| Message::DeleteDone(addr, res),
+                    |(addr, uid, name, res)| Message::DeleteDone(addr, uid, name, res),
                 )
             }
             Message::DeleteRow(addr) => {
@@ -1111,19 +1121,26 @@ impl App {
                     return Task::none();
                 }
                 let port = self.edit_port.trim().parse().unwrap_or(1621);
+                let (uid, name) = self
+                    .known_users
+                    .iter()
+                    .find(|(u, _)| u.addr == addr)
+                    .map(|(u, _)| (u.uid_hex.clone(), u.name.clone().unwrap_or_default()))
+                    .unwrap_or_default();
                 self.row_delete = None;
+                self.cloud_delete_prompt = None;
                 self.people_busy = true;
                 self.status_line = format!("正在刪除位址 {addr} …");
                 let sync_tx = self.clock_sync_tx.clone();
                 Task::perform(
                     async move {
                         let res = Self::delete_via_worker(&sync_tx, &ip, port, addr).await;
-                        (addr, res)
+                        (addr, uid, name, res)
                     },
-                    |(addr, res)| Message::DeleteDone(addr, res),
+                    |(addr, uid, name, res)| Message::DeleteDone(addr, uid, name, res),
                 )
             }
-            Message::DeleteDone(addr, res) => {
+            Message::DeleteDone(addr, uid, name, res) => {
                 self.people_busy = false;
                 match res {
                     Ok(msg) => {
@@ -1133,10 +1150,56 @@ impl App {
                         }
                         self.status_line = msg.clone();
                         self.push_people_log(format!("✓ {msg}"));
+                        let cloud_ready = !self.edit_cloud_endpoint.trim().is_empty()
+                            && !self.edit_cloud_api_key.trim().is_empty()
+                            && !self.edit_cloud_agent_id.trim().is_empty();
+                        if cloud_ready && !uid.is_empty() {
+                            self.cloud_delete_prompt = Some((uid, name));
+                        }
                     }
                     Err(msg) => {
                         self.status_line = format!("刪除失敗：{msg}");
                         self.push_people_log(format!("✗ 刪除失敗：{msg}"));
+                    }
+                }
+                Task::none()
+            }
+            Message::CloudDeleteConfirm => {
+                let Some((uid, name)) = self.cloud_delete_prompt.take() else {
+                    return Task::none();
+                };
+                let cfg = crate::config::CloudConfig {
+                    endpoint_url: Some(self.edit_cloud_endpoint.trim().to_string()),
+                    api_key: Some(self.edit_cloud_api_key.trim().to_string()),
+                    agent_id: self.edit_cloud_agent_id.trim().to_string(),
+                    timeout_secs: 60,
+                    auto_sync: false,
+                    interval_minutes: 60,
+                };
+                self.people_busy = true;
+                let label = if name.is_empty() { "無姓名".to_string() } else { name.clone() };
+                self.status_line = format!("正在從雲端名冊刪除「{label}」…");
+                Task::perform(
+                    async move { crate::cloud::delete_person(&cfg, &uid).await },
+                    Message::CloudDeleteDone,
+                )
+            }
+            Message::CloudDeleteDismiss => {
+                self.cloud_delete_prompt = None;
+                self.status_line = "只刪除本機卡鐘，雲端名冊未變更".to_string();
+                self.push_people_log("只刪除本機（未刪雲端名冊）".to_string());
+                Task::none()
+            }
+            Message::CloudDeleteDone(res) => {
+                self.people_busy = false;
+                match res {
+                    Ok(()) => {
+                        self.status_line = "已同步從雲端名冊刪除".to_string();
+                        self.push_people_log("✓ 已從雲端名冊刪除".to_string());
+                    }
+                    Err(msg) => {
+                        self.status_line = format!("本機已刪除，但雲端刪除失敗：{msg}");
+                        self.push_people_log(format!("✗ 雲端刪除失敗：{msg}"));
                     }
                 }
                 Task::none()
@@ -2064,9 +2127,26 @@ async fn read_via_worker(
         )
         .height(Length::Fill);
 
-        column![text(&self.status_line).size(13), form, list_area, log_area]
-        .spacing(12)
-        .into()
+        let mut page = column![text(&self.status_line).size(13)];
+        if let Some((_, name)) = &self.cloud_delete_prompt {
+            let label = if name.is_empty() { "（無姓名）" } else { name.as_str() };
+            page = page.push(
+                row![
+                    text(format!(
+                        "已從卡鐘刪除「{label}」。要一併從雲端名冊刪除嗎？（其他教室卡鐘若還有此人，下次同步會再上傳回來）"
+                    ))
+                    .size(13),
+                    self.action_button("是，同步刪除雲端", Message::CloudDeleteConfirm),
+                    self.action_button("否，只刪本機", Message::CloudDeleteDismiss),
+                ]
+                .spacing(8),
+            );
+        }
+        page.push(form)
+            .push(list_area)
+            .push(log_area)
+            .spacing(12)
+            .into()
     }
 
     /// 設定頁：卡鐘與兩套後台設定

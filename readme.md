@@ -450,6 +450,20 @@ target\release\face_copy.exe roundtrip --src-host 127.0.0.1 --src-port 1621 --sr
 - `8F 33` 對「沒有臉」的位址可能不回覆（要等逾時）或回 `0x05`，所以**不適合逐位址全表掃描**，
   改成只查已知位址。
 
+### 14) 刪除人員時可同步刪除雲端名冊（2026-12-16）
+
+- 雲端 `clock-cloud-service` v0.3.0：新增 `DELETE /api/v1/people/:card_uid`（X-Api-Key 驗證），
+  直接 `DELETE FROM people`；真的刪到 1 筆才 `version + 1`，重複刪回 200 不 bump（idempotent）。
+- **移除 `deleted` flag**：schema、`roster` SQL、`RosterPerson`、Agent 端 `filter(|p| !p.deleted)` 全部拿掉。
+  （之前軟刪的 row 上傳時 `UPDATE` 不動 `deleted`，所以永遠復活不了；硬刪後重新上傳會正常 `INSERT`。）
+- 舊 DB 的 `deleted` 欄位留著不影響（不再讀寫）。上線前先查 `SELECT card_uid, name FROM people WHERE deleted=1`，
+  有資料要 `DELETE FROM people WHERE deleted=1`，否則拿掉過濾後會重新出現在名冊。
+- **部署順序：先升 Agent，再升雲端。** 舊 Agent 反序列化名冊需要 `deleted` 欄位，新雲端不送會解析失敗。
+- Agent `punch-clock-tcp-receiver` v0.1.5：卡鐘刪除成功後，若「設定」的雲端 Endpoint／API Key／Agent ID 都有填，
+  人員管理頁出現提示列：「已從卡鐘刪除「姓名」。要一併從雲端名冊刪除嗎？[是，同步刪除雲端][否，只刪本機]」。
+  按「是」呼叫 DELETE API（期間鎖按鈕）；失敗只顯示訊息，本機已刪不可回滾。
+- 行為說明：刪除是從卡鐘（地端）觸發；其他教室卡鐘若還有此人，下次同步上傳會再把他寫回雲端，不同步刪除其他教室卡鐘。
+
 ---
 
 ## 7. GCP JSON Protocol（完整契約；唯一權威）

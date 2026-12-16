@@ -58,7 +58,6 @@ pub struct RosterPerson {
     pub name: String,
     pub face_b64: Option<String>,
     pub face_sha256: Option<String>,
-    pub deleted: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -147,7 +146,6 @@ fn cloud_face_index(roster: &RosterResponse) -> HashMap<String, bool> {
     roster
         .people
         .iter()
-        .filter(|p| !p.deleted)
         .map(|p| (p.card_uid.clone(), p.face_sha256.is_some()))
         .collect()
 }
@@ -252,6 +250,24 @@ pub async fn upload(
     Ok(parsed.results)
 }
 
+/// 從雲端名冊永久刪除一人（硬刪）。
+pub async fn delete_person(cfg: &CloudConfig, card_uid: &str) -> Result<(), String> {
+    let url = endpoint(cfg, &format!("/api/v1/people/{card_uid}"))?;
+    let key = api_key(cfg)?;
+    let resp = client(cfg)?
+        .delete(&url)
+        .header("X-Api-Key", key)
+        .send()
+        .await
+        .map_err(|e| format!("刪除雲端人員失敗：{e}"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        let text = resp.text().await.unwrap_or_default();
+        return Err(format!("刪除雲端人員失敗 HTTP {status}：{text}"));
+    }
+    Ok(())
+}
+
 pub async fn roster(cfg: &CloudConfig) -> Result<RosterResponse, String> {
     let url = endpoint(cfg, &format!("/api/v1/agents/{}/roster", cfg.agent_id))?;
     let key = api_key(cfg)?;
@@ -292,7 +308,7 @@ pub async fn apply(
     let mut name_updates: Vec<(u16, String)> = Vec::new();
     let mut face_updates: Vec<(String, u16, String, Option<String>)> = Vec::new();
 
-    for p in roster.people.iter().filter(|p| !p.deleted) {
+    for p in roster.people.iter() {
         if let Some((addr, old_name, local_sha)) = local.get(&p.card_uid).cloned() {
             if !p.name.is_empty() && old_name.as_deref().unwrap_or("") != p.name {
                 name_updates.push((addr, p.name.clone()));
