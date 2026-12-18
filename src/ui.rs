@@ -1910,6 +1910,19 @@ async fn read_via_worker(
         }
     }
 
+    /// 刪除鈕：雲端刪除提示未回答前停用，避免下一次刪除把提示清掉。
+    fn delete_button(
+        &self,
+        label: &'static str,
+        msg: Message,
+    ) -> Element<'_, Message, Theme, iced::Renderer> {
+        if self.people_busy || self.cloud_delete_prompt.is_some() {
+            button(label).into()
+        } else {
+            button(label).on_press(msg).into()
+        }
+    }
+
     /// 監控頁：本機 IP／卡鐘狀態／最近刷卡
     fn monitor_view(&self) -> Element<'_, Message, Theme, iced::Renderer> {
         let local_ips = self.local_ips.iter().fold(
@@ -2026,7 +2039,7 @@ async fn read_via_worker(
                     button("更新人員").into()
                 },
                 if self.editing.is_some() {
-                    self.action_button(
+                    self.delete_button(
                         if self.delete_armed {
                             "確認刪除"
                         } else {
@@ -2077,7 +2090,7 @@ async fn read_via_worker(
                         text(u.mode.label()).size(12),
                         text(if *has_face { "Face=true" } else { "Face=false" }).size(12),
                         self.action_button("編輯", Message::LoadUser(i)),
-                        self.action_button(
+                        self.delete_button(
                             if self.row_delete == Some(u.addr) {
                                 "確認刪除"
                             } else {
