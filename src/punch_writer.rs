@@ -917,7 +917,7 @@ async fn read_face_on(conn: &mut Conn, did: u8, addr: u16) -> Result<Vec<u8>, St
         data.extend_from_slice(&size.to_be_bytes());
         let pkt = build_large(did, CMD_FACE, &data);
         let started = std::time::Instant::now();
-        let r = conn.request(&pkt, Duration::from_secs(5)).await;
+        let r = conn.request(&pkt, FACE_PROBE_TIMEOUT).await;
         let ms = started.elapsed().as_millis();
         match &r {
             Ok(p) if p.cmd == CMD_DATA => diag(&format!(
@@ -965,7 +965,9 @@ pub async fn read_faces(
 ) -> Result<Vec<(u16, Result<Vec<u8>, String>)>, String> {
     let mut out = Vec::with_capacity(addrs.len());
     let mut conn: Option<Conn> = None;
-    for &addr in addrs {
+    let total = addrs.len();
+    for (i, &addr) in addrs.iter().enumerate() {
+        crate::progress::set(format!("讀取人臉 {}/{total}", i + 1));
         let mut last_err = String::new();
         let mut got = None;
         for _ in 0..2 {
@@ -980,11 +982,12 @@ pub async fn read_faces(
                     break;
                 }
                 Err(e) => {
-                    let nack = e.contains("回覆 0x05");
                     last_err = e;
-                    if !nack {
-                        conn = None;
+                    // 0x05＝此位址沒臉，重送只會多等約 1 秒；其他錯誤才重連重試。
+                    if last_err.contains("回覆 0x05") {
+                        break;
                     }
+                    conn = None;
                 }
             }
         }
@@ -1002,7 +1005,7 @@ pub async fn probe_faces(
     port: u16,
     did: u8,
     addrs: &[u16],
-) -> Result<Vec<(u16, bool)>, String> {
+) -> Result<Vec<(u16, Option<bool>)>, String> {
     let mut out = Vec::with_capacity(addrs.len());
     let total = addrs.len();
     for (i, &addr) in addrs.iter().enumerate() {
@@ -1048,12 +1051,12 @@ pub async fn probe_faces(
                     "probe face addr={addr} {} ({last})",
                     if has { "HAS" } else { "none" }
                 ));
-                out.push((addr, has));
+                out.push((addr, Some(has)));
             }
             None => {
-                // 單一位址失敗不中斷整批，記 ERROR 後當無臉繼續。
+                // 單一位址失敗不中斷整批，記 ERROR 後當無臉顯示（不回寫快取）。
                 diag(&format!("probe face addr={addr} ERROR {last}"));
-                out.push((addr, false));
+                out.push((addr, None));
             }
         }
     }

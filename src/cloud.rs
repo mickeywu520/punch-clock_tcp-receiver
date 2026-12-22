@@ -90,6 +90,43 @@ impl SyncState {
     }
 }
 
+/// 本機人臉快取：uid → 卡鐘上是否有人臉，由「重新整理清單」與讀臉結果更新。
+/// 沒記錄的 uid 視為未知（仍會探測）；只有明確讀到 0x05 才記 false。
+#[derive(Default, Serialize, Deserialize)]
+pub struct FaceIndex {
+    #[serde(default)]
+    pub people: HashMap<String, bool>,
+}
+
+impl FaceIndex {
+    fn path() -> PathBuf {
+        PathBuf::from("face_index.json")
+    }
+
+    pub fn load() -> Self {
+        std::fs::read_to_string(Self::path())
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self) -> Result<(), String> {
+        let text = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
+        std::fs::write(Self::path(), text).map_err(|e| e.to_string())
+    }
+}
+
+/// 把已知的 (uid, 是否有人臉) 併入 `face_index.json`。
+pub fn update_face_index(entries: impl IntoIterator<Item = (String, bool)>) {
+    let mut idx = FaceIndex::load();
+    for (uid, has) in entries {
+        idx.people.insert(uid, has);
+    }
+    if let Err(e) = idx.save() {
+        punch_writer::diag(&format!("face_index save failed: {e}"));
+    }
+}
+
 #[derive(Default)]
 pub struct ApplySummary {
     pub added: usize,
@@ -156,6 +193,15 @@ fn need_face(cloud_faces: Option<&HashMap<String, bool>>, uid: &str) -> bool {
     cloud_faces.map_or(true, |m| m.get(uid).copied().unwrap_or(true))
 }
 
+/// 雲端需要這人的臉，且本機快取沒有明確記成「沒臉」才讀。
+fn need_face_read(
+    cloud_faces: Option<&HashMap<String, bool>>,
+    cache: &HashMap<String, bool>,
+    uid: &str,
+) -> bool {
+    need_face(cloud_faces, uid) && cache.get(uid).copied().unwrap_or(true)
+}
+
 pub async fn snapshot(
     ip: &str,
     port: u16,
@@ -178,30 +224,49 @@ pub async fn snapshot(
         ));
     }
     punch_writer::diag(&format!("snapshot start ip={ip}:{port} users={}", users.len()));
+    let mut face_index = FaceIndex::load();
     let face_addrs: Vec<u16> = users
         .iter()
-        .filter(|u| need_face(cloud_faces, &u.uid_hex))
+        .filter(|u| need_face_read(cloud_faces, &face_index.people, &u.uid_hex))
         .map(|u| u.addr)
         .collect();
     let face_total = face_addrs.len();
+    punch_writer::diag(&format!(
+        "snapshot face read: users={} read={} (cache skip={})",
+        users.len(),
+        face_total,
+        users.len().saturating_sub(face_total)
+    ));
+    let uid_by_addr: HashMap<u16, String> = users
+        .iter()
+        .map(|u| (u.addr, u.uid_hex.clone()))
+        .collect();
     let mut faces: HashMap<u16, Vec<u8>> = HashMap::new();
     let mut face_errs: HashMap<u16, String> = HashMap::new();
     if face_total > 0 {
         // 先讀人員已關掉連線；整批共用一條暖機連線，避免逐人重連被卡鐘交錯拒絕。
         crate::progress::set(format!("讀取人臉 0/{face_total}"));
-        let mut done = 0usize;
         for (addr, res) in punch_writer::read_faces(ip, port, 1, &face_addrs).await? {
-            done += 1;
-            crate::progress::set(format!("讀取人臉 {done}/{face_total}"));
             match res {
                 Ok(f) => {
                     faces.insert(addr, f);
+                    if let Some(uid) = uid_by_addr.get(&addr) {
+                        face_index.people.insert(uid.clone(), true);
+                    }
                 }
                 Err(e) => {
+                    if e.contains("回覆 0x05") {
+                        if let Some(uid) = uid_by_addr.get(&addr) {
+                            face_index.people.insert(uid.clone(), false);
+                        }
+                    }
                     face_errs.insert(addr, e);
                 }
             }
         }
+    }
+    if let Err(e) = face_index.save() {
+        punch_writer::diag(&format!("face_index save failed: {e}"));
     }
     let mut out = Vec::with_capacity(users.len());
     for u in users {
@@ -519,6 +584,7 @@ pub async fn upload_person(
         state.people.insert(r.card_uid.clone(), h.clone());
     }
     state.save()?;
+    update_face_index([(u.uid_hex.clone(), true)]);
     Ok(format!(
         "已上傳位址 {} {} 的人臉（狀態 {}）",
         addr,
@@ -542,6 +608,14 @@ pub async fn download(
     let mut state = SyncState::load();
     let summary = apply(ip, port, &users, &roster, &mut state).await;
     state.save()?;
+    // 雲端有臉的人下載後卡鐘應該也有臉；確切結果由下次讀臉或重新整理清單更新。
+    update_face_index(
+        roster
+            .people
+            .iter()
+            .filter(|p| p.face_b64.is_some())
+            .map(|p| (p.card_uid.clone(), true)),
+    );
 
     let mut msg = format!(
         "下載 {} 人（版本 {}）；新增 {}、更新姓名 {}、更新人臉 {}、失敗 {}",
@@ -574,6 +648,14 @@ mod tests {
         assert!(need_face(Some(&m), "A"));
         assert!(!need_face(Some(&m), "B"));
         assert!(need_face(Some(&m), "C"));
+        let mut cache = HashMap::new();
+        cache.insert("C".to_string(), false);
+        assert!(!need_face_read(None, &cache, "C"));
+        assert!(need_face_read(None, &cache, "D"));
+        assert!(!need_face_read(Some(&m), &HashMap::new(), "B"));
+        assert!(need_face_read(Some(&m), &HashMap::new(), "A"));
+        assert!(!need_face_read(Some(&m), &cache, "C"));
+        assert!(need_face_read(None, &cache, "D"));
     }
 
     #[test]
