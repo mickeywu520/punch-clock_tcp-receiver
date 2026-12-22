@@ -269,7 +269,7 @@ target\release\face_copy.exe roundtrip --src-host 127.0.0.1 --src-port 1621 --sr
 
 ### 9) UI 操作更新（v0.0.9）
 
-- **重新整理清單**：每列顯示 `Face=true` / `Face=false`（會逐人探測 8FH，人數多時較慢）。
+- **重新整理清單**：每列顯示 `Face=true` / `Face=false`。人臉探測是逐位址重開暖機連線（間隔 500ms），實測每位址約 1.5 秒；單一位址逾時 30 秒、失敗重試一次，仍失敗只寫 `ERROR` 到 `face.log` 並當無臉繼續，不會中斷整批。
 - 清單按鈕由「載入」改為「**編輯**」。
 - **定時同步卡鐘**（2026-12-10）：設定頁 checkbox，預設不啟用；只保留這一種定時功能。
   流程＝讀卡鐘 → 上傳雲端 → 下載名冊 → 寫回卡鐘（缺的人新增、姓名不同改名、臉不同重寫；不刪人）。
@@ -468,12 +468,17 @@ target\release\face_copy.exe roundtrip --src-host 127.0.0.1 --src-port 1621 --sr
 
 ### 15) 人臉讀取修正、單人上傳與上傳／下載／每日排程重構（2026-12-23）
 
-- **人臉漏傳修正**：舊 `face.log` 顯示逐人重開 TCP 連線會被卡鐘交錯回 `0x05`／逾時；改為 `read_faces` 共用同一條暖機連線整批讀臉，`probe_faces` 共用連線探測、`read_face` 失敗（含 `0x05`）重連重試一次，人臉每段逾時改 5 秒；`snapshot` 整批讀臉且連線失敗直接報錯。
+- **人臉漏傳修正**：舊 `face.log` 顯示逐人重開 TCP 連線會被卡鐘交錯回 `0x05`／逾時；改為 `read_faces` 共用同一條暖機連線整批讀臉，`probe_faces` 探測（v0.1.10 起改每位址重開暖機連線，見下）、`read_face` 失敗（含 `0x05`）重連重試一次，人臉每段逾時改 5 秒；`snapshot` 整批讀臉且連線失敗直接報錯。
 - **單人人臉上傳**：新增 `cloud::upload_person` 與 UI 位址欄；先讀該位址人員與是否有人臉 → 彈窗確認（無臉時詢問是否重新存取）→ 確定才上傳該人。
 - **上傳卡鐘**：一律 `force=true`，每次讀所有人員與人臉；本機空姓名保留雲端姓名、本機沒臉保留雲端人臉、有人臉且不同則覆蓋。雲端 `clock-cloud-service` v0.3.1 同步修正 `name_writable`（force 時空姓名不覆蓋）。
 - **同步卡鐘改為下載雲端（寫入卡鐘）**：移除同步流程的上傳階段與 `cloud::sync`，改為 `cloud::download`＝`roster` + `apply`；只新增／更新，不刪卡鐘多出來的人。
 - **定時排程**：移除 `config.cloud.auto_sync`、`interval_minutes`，改為兩個獨立設定 `auto_upload`、`auto_download`（各含 `enabled`、`time`）；UI 輸入框拆成時／分兩欄，只保留數字、最多 2 碼，儲存時單碼自動補零並驗證 00:00～23:59；時間只在指定分鐘命中時觸發，不補跑。舊 config 的 `auto_sync`／`interval_minutes` 與舊版布林 `auto_upload` 均可正常讀取（排程視為未啟用）。
 - 驗證：Agent `cargo test` 67 passed、2 passed；Cloud `cargo test` 5 passed；雲端 v0.3.1 已部署 GCP VM。
+- **v0.1.8～v0.1.10 重新整理清單人臉掃描修正**（南工實測 639 人通過）：
+  - `read_users` 不再依 12H/15H 回報人數提前結束（南工回報 589、實際 639，後段人員會被漏掉）；改為掃到 NACK 或連續 200 個空位址才停。
+  - `probe_faces` 每個位址寫入 `face.log`（`probe face addr=... none/HAS/ERROR`）並更新進度；共用連線會被卡鐘拖到約 1 秒且連線會失效，改為每位址重新開暖機連線（沿用 `open_face_conn` 的 500ms 間隔），`0x05` 直接視為無臉不再立刻重送。
+  - 人臉探測逾時獨立為 `FACE_PROBE_TIMEOUT` 30 秒（原 5 秒），單一位址重試一次仍失敗只記 `ERROR` 並當無臉繼續；`OP_TIMEOUT` 3→5 秒、`CONNECT_TIMEOUT` 3→10 秒；UI 等待上限 1800→7200 秒。
+  - 版本定為 v0.1.10。
 
 ---
 

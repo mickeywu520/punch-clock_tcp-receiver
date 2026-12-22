@@ -564,16 +564,12 @@ async fn read_people_with_faces_oneshot(
     >,
 ) {
     let res = async {
-        let want = crate::punch_writer::available_users(ip, port, 1)
-            .await
-            .ok()
-            .map(|n| n as usize);
-        let users = crate::punch_writer::read_users(ip, port, 1, start, end, want).await?;
-        crate::progress::set(format!("讀取人臉 0/{}", users.len()));
+        // 不用 12H/15H 人數提前結束（可能低於實際），確保逐位址掃到表格結尾。
+        let users = crate::punch_writer::read_users(ip, port, 1, start, end, None).await?;
         let addrs: Vec<u16> = users.iter().map(|u| u.addr).collect();
         let flags: std::collections::HashMap<u16, bool> =
             crate::punch_writer::probe_faces(ip, port, 1, &addrs)
-                .await
+                .await?
                 .into_iter()
                 .collect();
         Ok(users

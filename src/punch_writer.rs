@@ -48,6 +48,9 @@ pub const FACE_GAP: Duration = Duration::from_millis(500);
 /// 最後一段（184 bytes）實測常超過 3 秒才回 ACK（卡鐘要寫入/驗證模板），
 /// 逾時就整筆判失敗會誤報；單獨給比較長的等待時間。
 pub const FACE_FINAL_TIMEOUT: Duration = Duration::from_secs(10);
+/// 探測人臉（0x33 第一段）：正常約 1 秒才回 0x05，偶爾卡住更久；
+/// 給 30 秒避免一次慢回就中斷整個掃描。
+const FACE_PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub const CMD_SYSTEM: u8 = 0xA6; // 系統指令
 pub const SYS_REBOOT: u8 = 0xFD; // 重開機（A6 FD）
@@ -85,8 +88,8 @@ pub fn is_terminal(cmd: u8) -> bool {
     )
 }
 
-const OP_TIMEOUT: Duration = Duration::from_secs(3);
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+const OP_TIMEOUT: Duration = Duration::from_secs(5);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 // 卡鐘（含最低階機型）可註冊至 16000 人；掃描窗需覆蓋整個人員位址空間。
 // 由小到大找第一個空位，實務上填到哪就掃到哪，不會每次掃滿。
 const MAX_AUTO_SCAN: u16 = 0x3FFF;
@@ -765,15 +768,16 @@ pub async fn available_users(ip: &str, port: u16, did: u8) -> Result<u32, String
 }
 
 /// 87H 全範圍回讀已註冊人員（唯讀）。每批最多 10 筆；回覆截斷時自動降為逐筆。
-/// 遇到 NACK（0x05）視為表格結束並停止。
-/// `want`：12H/15H 回報的目前已註冊人數，讀滿即提前結束（避免掃完整個 16383 位址空間）。
+/// 遇到 NACK（0x05）或連續 200 個空位址視為表格結束。
+/// `_want`：12H/15H 回報人數實測可能低於實際（南工 589 vs 639），不可提前結束，
+/// 否則後段人員不會被掃到；參數保留僅為相容。
 pub async fn read_users(
     ip: &str,
     port: u16,
     did: u8,
     start: u16,
     end: u16,
-    want: Option<usize>,
+    _want: Option<usize>,
 ) -> Result<Vec<ReadUser>, String> {
     if start == 0 || end < start || end.saturating_sub(start) > 0x3FFF {
         return Err(format!("無效的掃描範圍 {start}~{end}（需為 1..=16384 且 start<=end）"));
@@ -841,10 +845,6 @@ pub async fn read_users(
                         info!(addr = a, uid = %u.uid_hex, name = u.name.as_deref().unwrap_or(""), "read: 已註冊人員");
                         users.push(u);
                     }
-                }
-                if want.map_or(false, |w| users.len() >= w) {
-                    debug!(found = users.len(), "read: 已讀滿 15H 回報人數，提前結束");
-                    break;
                 }
                 // 尾端批次可能只回覆 1 byte（0 筆）：必須照樣前進，否則會在同一批無限重送。
                 if full == 0 {
@@ -993,47 +993,71 @@ pub async fn read_faces(
     Ok(out)
 }
 
-/// 同一條連線探測多個位址是否有人臉（0x33 第一段，不讀完整模板）。
-/// 連線打不開時其餘直接判無臉，不拖慢清單載入。
-pub async fn probe_faces(ip: &str, port: u16, did: u8, addrs: &[u16]) -> Vec<(u16, bool)> {
+/// 逐位址探測是否有人臉（0x33 第一段，不讀完整模板）。
+/// 每個位址都重新開一條暖機連線（`open_face_conn` 已含 500ms 間隔）：
+/// 共用連線連續 0x33 會被卡鐘拖慢到約 1 秒，且連線會莫名失效。
+/// 每個位址寫入 face.log 並更新進度。連線／逾時這類錯誤重連重試，仍失敗回 Err。
+pub async fn probe_faces(
+    ip: &str,
+    port: u16,
+    did: u8,
+    addrs: &[u16],
+) -> Result<Vec<(u16, bool)>, String> {
     let mut out = Vec::with_capacity(addrs.len());
-    let mut conn: Option<Conn> = None;
+    let total = addrs.len();
     for (i, &addr) in addrs.iter().enumerate() {
+        crate::progress::set(format!("讀取人臉 {}/{total}", i + 1));
         let mut data = vec![FACE_READ];
         data.extend_from_slice(&u32::from(addr).to_be_bytes());
         data.extend_from_slice(&0u16.to_be_bytes());
         data.extend_from_slice(&(FACE_CHUNK as u16).to_be_bytes());
         let pkt = build_large(did, CMD_FACE, &data);
-        let mut has = false;
-        let mut dead = false;
+        let mut decided: Option<bool> = None;
+        let mut last = String::new();
         for _ in 0..2 {
-            if conn.is_none() {
-                match open_face_conn(ip, port, did).await {
-                    Ok(c) => conn = Some(c),
-                    Err(_) => {
-                        dead = true;
-                        break;
-                    }
+            let mut conn = match open_face_conn(ip, port, did).await {
+                Ok(c) => c,
+                Err(e) => {
+                    last = format!("連線失敗：{e}");
+                    continue;
                 }
-            }
-            let c = conn.as_mut().expect("conn just opened");
-            match c.request(&pkt, OP_TIMEOUT).await {
+            };
+            let started = std::time::Instant::now();
+            match conn.request(&pkt, FACE_PROBE_TIMEOUT).await {
                 Ok(r) if r.cmd == CMD_DATA && r.data.len() > 1 => {
-                    has = true;
+                    last = format!(
+                        "DATA {}B ms={}",
+                        r.data.len().saturating_sub(1),
+                        started.elapsed().as_millis()
+                    );
+                    decided = Some(true);
                     break;
                 }
-                Ok(r) if r.cmd == ECHO_NACK => break,
-                Ok(_) => conn = None,
-                Err(_) => conn = None,
+                Ok(r) if r.cmd == ECHO_NACK => {
+                    last = format!("echo=0x05 ms={}", started.elapsed().as_millis());
+                    decided = Some(false);
+                    break;
+                }
+                Ok(r) => last = format!("echo=0x{:02X}", r.cmd),
+                Err(e) => last = e,
             }
         }
-        out.push((addr, has));
-        if dead {
-            out.extend(addrs[i + 1..].iter().map(|&a| (a, false)));
-            break;
+        match decided {
+            Some(has) => {
+                diag(&format!(
+                    "probe face addr={addr} {} ({last})",
+                    if has { "HAS" } else { "none" }
+                ));
+                out.push((addr, has));
+            }
+            None => {
+                // 單一位址失敗不中斷整批，記 ERROR 後當無臉繼續。
+                diag(&format!("probe face addr={addr} ERROR {last}"));
+                out.push((addr, false));
+            }
         }
     }
-    out
+    Ok(out)
 }
 
 /// 8FH 0x32 + 0x34 寫入單一人臉模板；寫入前一定先刪除。

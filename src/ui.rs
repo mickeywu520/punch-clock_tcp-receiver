@@ -1845,9 +1845,9 @@ async fn read_people_with_faces_via_worker(
             reply,
         })
         .map_err(|_| "同步 worker 已結束".to_string())?;
-    tokio::time::timeout(Duration::from_secs(1800), rx)
+    tokio::time::timeout(Duration::from_secs(7200), rx)
         .await
-        .map_err(|_| "等待人員／人臉回讀逾時（1800 秒）".to_string())?
+        .map_err(|_| "等待人員／人臉回讀逾時（7200 秒）".to_string())?
         .map_err(|_| "同步 worker 未回應".to_string())?
 }
 
