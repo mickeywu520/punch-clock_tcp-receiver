@@ -79,15 +79,16 @@ pub enum ClockSyncCmd {
         port: u16,
         reply: tokio::sync::oneshot::Sender<Result<String, String>>,
     },
-    /// GUI 雲端同步：worker 先釋放 session，再執行上傳／同步。
+    /// GUI 雲端操作：worker 先釋放 session，再執行上傳／下載。
     CloudRun {
         ip: String,
         port: u16,
         cfg: crate::config::CloudConfig,
         classroom: String,
+        /// true＝下載雲端名冊寫入卡鐘；false＝上傳卡鐘到雲端。
         sync: bool,
-        /// true＝以卡鐘為準覆蓋雲端（僅「上傳卡鐘」按鈕會帶）。
-        force: bool,
+        /// Some(addr)＝只上傳該位址人員＋人臉，不掃描全表。
+        addr: Option<u16>,
         reply: tokio::sync::oneshot::Sender<Result<String, String>>,
     },
 }
@@ -303,8 +304,8 @@ pub async fn run_clock_sync(
             Ok(Some(ClockSyncCmd::DeleteUser { ip, port, addr, reply })) => {
                 delete_user_oneshot(&ip, port, addr, reply).await;
             }
-            Ok(Some(ClockSyncCmd::CloudRun { ip, port, cfg, classroom, sync, force, reply })) => {
-                cloud_run_oneshot(ip, port, cfg, classroom, sync, force, reply).await;
+            Ok(Some(ClockSyncCmd::CloudRun { ip, port, cfg, classroom, sync, addr, reply })) => {
+                cloud_run_oneshot(ip, port, cfg, classroom, sync, addr, reply).await;
             }
             Ok(Some(ClockSyncCmd::ReadPeopleWithFaces { ip, port, start, end, reply })) => {
                 read_people_with_faces_oneshot(&ip, port, start, end, reply).await;
@@ -364,8 +365,8 @@ pub async fn run_clock_sync(
             Ok(Some(ClockSyncCmd::DeleteUser { ip, port, addr, reply })) => {
                 delete_user_oneshot(&ip, port, addr, reply).await;
             }
-            Ok(Some(ClockSyncCmd::CloudRun { ip, port, cfg, classroom, sync, force, reply })) => {
-                cloud_run_oneshot(ip, port, cfg, classroom, sync, force, reply).await;
+            Ok(Some(ClockSyncCmd::CloudRun { ip, port, cfg, classroom, sync, addr, reply })) => {
+                cloud_run_oneshot(ip, port, cfg, classroom, sync, addr, reply).await;
             }
             Ok(Some(ClockSyncCmd::ReadPeopleWithFaces { ip, port, start, end, reply })) => {
                 read_people_with_faces_oneshot(&ip, port, start, end, reply).await;
@@ -480,10 +481,10 @@ async fn manage_session(
                     let _ = reply.send(res);
                     return Ok(());
                 }
-                Some(ClockSyncCmd::CloudRun { ip, port, cfg, classroom, sync, force, reply }) => {
-                    info!(%ip, port, sync, force, "cloud: worker 接手，先釋放 session");
+                Some(ClockSyncCmd::CloudRun { ip, port, cfg, classroom, sync, addr, reply }) => {
+                    info!(%ip, port, sync, addr, "cloud: worker 接手，先釋放 session");
                     drop(stream);
-                    cloud_run_oneshot(ip, port, cfg, classroom, sync, force, reply).await;
+                    cloud_run_oneshot(ip, port, cfg, classroom, sync, addr, reply).await;
                     return Ok(());
                 }
                 Some(ClockSyncCmd::ReadPeopleWithFaces { ip, port, start, end, reply }) => {
@@ -568,14 +569,20 @@ async fn read_people_with_faces_oneshot(
             .ok()
             .map(|n| n as usize);
         let users = crate::punch_writer::read_users(ip, port, 1, start, end, want).await?;
-        let mut out = Vec::with_capacity(users.len());
-        let total = users.len();
-        for (i, u) in users.into_iter().enumerate() {
-            crate::progress::set(format!("讀取人臉 {}/{total}", i + 1));
-            let has = crate::punch_writer::has_face(ip, port, 1, u.addr).await;
-            out.push((u, has));
-        }
-        Ok(out)
+        crate::progress::set(format!("讀取人臉 0/{}", users.len()));
+        let addrs: Vec<u16> = users.iter().map(|u| u.addr).collect();
+        let flags: std::collections::HashMap<u16, bool> =
+            crate::punch_writer::probe_faces(ip, port, 1, &addrs)
+                .await
+                .into_iter()
+                .collect();
+        Ok(users
+            .into_iter()
+            .map(|u| {
+                let has = flags.get(&u.addr).copied().unwrap_or(false);
+                (u, has)
+            })
+            .collect())
     }
     .await;
     let _ = reply.send(res);
@@ -593,21 +600,23 @@ async fn reboot_oneshot(
     let _ = reply.send(res);
 }
 
-/// 雲端上傳／同步（worker 已釋放 session 後執行）。
+/// 雲端上傳／下載（worker 已釋放 session 後執行）。
 async fn cloud_run_oneshot(
     ip: String,
     port: u16,
     cfg: crate::config::CloudConfig,
     classroom: String,
     sync: bool,
-    force: bool,
+    addr: Option<u16>,
     reply: tokio::sync::oneshot::Sender<Result<String, String>>,
 ) {
-    info!(%ip, port, sync, force, "cloud: 一次性執行");
-    let res = if sync {
-        crate::cloud::sync(&ip, port, &cfg, &classroom).await
+    info!(%ip, port, sync, addr, "cloud: 一次性執行");
+    let res = if let Some(addr) = addr {
+        crate::cloud::upload_person(&ip, port, &cfg, &classroom, addr).await
+    } else if sync {
+        crate::cloud::download(&ip, port, &cfg).await
     } else {
-        crate::cloud::upload_only(&ip, port, &cfg, &classroom, force).await
+        crate::cloud::upload_only(&ip, port, &cfg, &classroom).await
     };
     info!(ok = res.is_ok(), "cloud: 完成，回傳結果給 UI");
     let _ = reply.send(res);

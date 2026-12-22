@@ -67,7 +67,13 @@
     "api_key": null,
     "agent_id": "nangong-01",
     "timeout_secs": 120,
-    "auto_upload": false,
-    "interval_minutes": 60
+    "auto_upload": {
+      "enabled": false,
+      "time": "00:00"
+    },
+    "auto_download": {
+      "enabled": false,
+      "time": "23:00"
+    }
   }
 }

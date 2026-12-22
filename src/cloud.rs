@@ -178,24 +178,40 @@ pub async fn snapshot(
         ));
     }
     punch_writer::diag(&format!("snapshot start ip={ip}:{port} users={}", users.len()));
-    let mut out = Vec::with_capacity(users.len());
-    let face_total = users.len();
-    for (i, u) in users.into_iter().enumerate() {
-        let face = if need_face(cloud_faces, &u.uid_hex) {
-            crate::progress::set(format!("讀取人臉 {}/{face_total}", i + 1));
-            match punch_writer::read_face(ip, port, 1, u.addr).await {
-                Ok(f) => Some(f),
+    let face_addrs: Vec<u16> = users
+        .iter()
+        .filter(|u| need_face(cloud_faces, &u.uid_hex))
+        .map(|u| u.addr)
+        .collect();
+    let face_total = face_addrs.len();
+    let mut faces: HashMap<u16, Vec<u8>> = HashMap::new();
+    let mut face_errs: HashMap<u16, String> = HashMap::new();
+    if face_total > 0 {
+        // 先讀人員已關掉連線；整批共用一條暖機連線，避免逐人重連被卡鐘交錯拒絕。
+        crate::progress::set(format!("讀取人臉 0/{face_total}"));
+        let mut done = 0usize;
+        for (addr, res) in punch_writer::read_faces(ip, port, 1, &face_addrs).await? {
+            done += 1;
+            crate::progress::set(format!("讀取人臉 {done}/{face_total}"));
+            match res {
+                Ok(f) => {
+                    faces.insert(addr, f);
+                }
                 Err(e) => {
-                    punch_writer::diag(&format!(
-                        "snapshot {} addr={} face unavailable: {e}",
-                        u.uid_hex, u.addr
-                    ));
-                    None
+                    face_errs.insert(addr, e);
                 }
             }
-        } else {
-            None
-        };
+        }
+    }
+    let mut out = Vec::with_capacity(users.len());
+    for u in users {
+        let face = faces.remove(&u.addr);
+        if let Some(e) = face_errs.get(&u.addr) {
+            punch_writer::diag(&format!(
+                "snapshot {} addr={} face unavailable: {e}",
+                u.uid_hex, u.addr
+            ));
+        }
         let face_sha256 = face
             .as_ref()
             .map(|b| format!("{:x}", Sha256::digest(b)));
@@ -215,7 +231,6 @@ pub async fn upload(
     cfg: &CloudConfig,
     classroom: &str,
     users: &[SnapshotUser],
-    force: bool,
 ) -> Result<Vec<UploadResult>, String> {
     let url = endpoint(cfg, &format!("/api/v1/agents/{}/people/batch", cfg.agent_id))?;
     let key = api_key(cfg)?;
@@ -230,7 +245,7 @@ pub async fn upload(
         })
         .collect();
     let body = UploadBody {
-        force,
+        force: true,
         classroom: classroom.to_string(),
         people,
     };
@@ -425,18 +440,12 @@ pub async fn upload_only(
     port: u16,
     cfg: &CloudConfig,
     classroom: &str,
-    force: bool,
 ) -> Result<String, String> {
     crate::progress::set("上傳卡鐘：讀取人員與人臉 …");
-    // 非強制上傳只讀「需要」的人臉；強制上傳（以本機為準）才逐人讀取。
-    let cloud_faces = if force {
-        None
-    } else {
-        roster(cfg).await.ok().map(|r| cloud_face_index(&r))
-    };
-    let users = snapshot(ip, port, cloud_faces.as_ref()).await?;
+    // 上傳一律以卡鐘為準：讀所有人員與人臉，雲端沒有的補上、不同的覆蓋。
+    let users = snapshot(ip, port, None).await?;
     crate::progress::set(format!("上傳卡鐘：上傳 {} 人至雲端 …", users.len()));
-    let results = upload(cfg, classroom, &users, force).await?;
+    let results = upload(cfg, classroom, &users).await?;
     let mut state = SyncState::load();
     for r in &results {
         if let Some(h) = &r.face_sha256 {
@@ -453,35 +462,89 @@ pub async fn upload_only(
     ))
 }
 
-pub async fn sync(
+/// 單一人員＋人臉（force=true）：只讀指定位址，不掃描全表。
+pub async fn upload_person(
     ip: &str,
     port: u16,
     cfg: &CloudConfig,
     classroom: &str,
+    addr: u16,
 ) -> Result<String, String> {
-    // 先取雲端名冊索引，只讀需要的人臉（雲端沒有的人、或雲端已有臉要對比的人）。
-    let cloud_faces = roster(cfg).await.ok().map(|r| cloud_face_index(&r));
-    crate::progress::set("同步：讀取卡鐘人員 …");
-    let users = snapshot(ip, port, cloud_faces.as_ref()).await?;
-    // 同步固定 force=false：卡鐘是舊資料，絕不覆蓋雲端既有姓名／人臉。
-    crate::progress::set(format!("同步：上傳 {} 人至雲端 …", users.len()));
-    let uploads = upload(cfg, classroom, &users, false).await?;
-    let mut state = SyncState::load();
-    for r in &uploads {
-        if let Some(h) = &r.face_sha256 {
-            state.people.insert(r.card_uid.clone(), h.clone());
-        }
+    if addr == 0 || addr > 0x3FFF {
+        return Err(format!("無效的人員位址 {addr}（需為 1~16383）"));
     }
+    crate::progress::set(format!("讀取位址 {addr} 人員與人臉 …"));
+    let u = punch_writer::read_users(ip, port, 1, addr, addr, None)
+        .await?
+        .into_iter()
+        .next()
+        .ok_or_else(|| format!("位址 {addr} 沒有人員"))?;
+    let face = punch_writer::read_face(ip, port, 1, addr)
+        .await
+        .map_err(|e| format!("位址 {addr} 讀取人臉失敗（可能未註冊人臉）：{e}"))?;
+    let face_sha256 = Some(format!("{:x}", Sha256::digest(&face)));
+    // 2EH 姓名讀不到時沿用雲端姓名，避免 force 上傳把人名清空。
+    let name = match u.name.clone() {
+        Some(n) => Some(n),
+        None => roster(cfg)
+            .await
+            .map_err(|e| format!("讀不到本機姓名，且無法取得雲端姓名：{e}"))?
+            .people
+            .into_iter()
+            .find(|p| p.card_uid == u.uid_hex)
+            .map(|p| p.name)
+            .filter(|n| !n.is_empty()),
+    };
+    let user = SnapshotUser {
+        addr: u.addr,
+        uid_hex: u.uid_hex.clone(),
+        name,
+        face: Some(face),
+        face_sha256: face_sha256.clone(),
+        clear_face: false,
+    };
+    crate::progress::set(format!("上傳位址 {addr} 至雲端 …"));
+    let results = upload(cfg, classroom, std::slice::from_ref(&user)).await?;
+    let r = results
+        .first()
+        .ok_or_else(|| "雲端未回傳上傳結果".to_string())?;
+    if r.face_sha256 != face_sha256 {
+        return Err(format!(
+            "雲端未儲存人臉（{}，狀態：{}）",
+            u.uid_hex, r.status
+        ));
+    }
+    let mut state = SyncState::load();
+    if let Some(h) = &r.face_sha256 {
+        state.people.insert(r.card_uid.clone(), h.clone());
+    }
+    state.save()?;
+    Ok(format!(
+        "已上傳位址 {} {} 的人臉（狀態 {}）",
+        addr,
+        user.name.as_deref().unwrap_or("（無姓名）"),
+        r.status
+    ))
+}
 
-    crate::progress::set("同步：下載雲端名冊 …");
+pub async fn download(
+    ip: &str,
+    port: u16,
+    cfg: &CloudConfig,
+) -> Result<String, String> {
+    crate::progress::set("下載雲端：讀取名冊 …");
     let roster = roster(cfg).await?;
-    crate::progress::set(format!("同步：套用 {} 人至卡鐘 …", roster.people.len()));
+    let cloud_faces = cloud_face_index(&roster);
+    crate::progress::set("下載雲端：讀取卡鐘人員 …");
+    // 只需要比對雲端已有臉的卡鐘人臉，其餘不讀臉。
+    let users = snapshot(ip, port, Some(&cloud_faces)).await?;
+    crate::progress::set(format!("下載雲端：套用 {} 人至卡鐘 …", roster.people.len()));
+    let mut state = SyncState::load();
     let summary = apply(ip, port, &users, &roster, &mut state).await;
     state.save()?;
 
     let mut msg = format!(
-        "上傳 {} 人；下載 {} 人（版本 {}）；新增 {}、更新姓名 {}、更新人臉 {}、失敗 {}",
-        users.len(),
+        "下載 {} 人（版本 {}）；新增 {}、更新姓名 {}、更新人臉 {}、失敗 {}",
         roster.people.len(),
         roster.version,
         summary.added,
@@ -511,5 +574,22 @@ mod tests {
         assert!(need_face(Some(&m), "A"));
         assert!(!need_face(Some(&m), "B"));
         assert!(need_face(Some(&m), "C"));
+    }
+
+    #[test]
+    fn upload_person_rejects_out_of_range_addr() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let cfg = CloudConfig::default();
+        assert!(rt
+            .block_on(upload_person("127.0.0.1", 1, &cfg, "x", 0))
+            .unwrap_err()
+            .contains("無效"));
+        assert!(rt
+            .block_on(upload_person("127.0.0.1", 1, &cfg, "x", 0x4000))
+            .unwrap_err()
+            .contains("無效"));
     }
 }

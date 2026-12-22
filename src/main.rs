@@ -173,8 +173,10 @@ fn run() -> anyhow::Result<()> {
                         cloud_endpoint: g.cloud.endpoint_url.clone().unwrap_or_default(),
                         cloud_api_key: g.cloud.api_key.clone().unwrap_or_default(),
                         cloud_agent_id: g.cloud.agent_id.clone(),
-                        cloud_auto_sync: g.cloud.auto_sync,
-                        cloud_auto_interval: g.cloud.interval_minutes.to_string(),
+                        cloud_auto_upload_enabled: g.cloud.auto_upload.enabled,
+                        cloud_auto_upload_time: g.cloud.auto_upload.time.clone(),
+                        cloud_auto_download_enabled: g.cloud.auto_download.enabled,
+                        cloud_auto_download_time: g.cloud.auto_download.time.clone(),
                         status_line: format!(
                             "就緒。本機監聽 {}:{}，GCP {}、人資 {}。",
                             g.listen.bind,

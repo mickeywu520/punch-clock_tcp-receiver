@@ -187,6 +187,40 @@ impl Default for GcpConfig {
     }
 }
 
+/// 相容舊版 `"auto_upload": false`（布林）格式；布林值一律當未啟用，由使用者重新設定。
+fn de_schedule<'de, D>(d: D) -> Result<ScheduleConfig, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Raw {
+        Full(ScheduleConfig),
+        Legacy(bool),
+    }
+    Ok(match Raw::deserialize(d)? {
+        Raw::Full(s) => s,
+        Raw::Legacy(_) => ScheduleConfig::default(),
+    })
+}
+
+/// 每日固定時間排程（本機時間 HH:MM）；錯過不補跑。
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct ScheduleConfig {
+    pub enabled: bool,
+    pub time: String,
+}
+
+impl Default for ScheduleConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            time: "00:00".to_string(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct CloudConfig {
@@ -196,9 +230,12 @@ pub struct CloudConfig {
     /// 例如 nangong-01
     pub agent_id: String,
     pub timeout_secs: u64,
-    /// 定時同步：上傳＋下載套用（預設不啟用）
-    pub auto_sync: bool,
-    pub interval_minutes: u64,
+    /// 每日定期上傳（卡鐘 → 雲端，預設不啟用）
+    #[serde(deserialize_with = "de_schedule")]
+    pub auto_upload: ScheduleConfig,
+    /// 每日定期下載雲端寫入卡鐘（雲端 → 卡鐘，預設不啟用）
+    #[serde(deserialize_with = "de_schedule")]
+    pub auto_download: ScheduleConfig,
 }
 
 impl Default for CloudConfig {
@@ -208,8 +245,11 @@ impl Default for CloudConfig {
             api_key: None,
             agent_id: "clock-01".to_string(),
             timeout_secs: 120,
-            auto_sync: false,
-            interval_minutes: 60,
+            auto_upload: ScheduleConfig::default(),
+            auto_download: ScheduleConfig {
+                enabled: false,
+                time: "23:00".to_string(),
+            },
         }
     }
 }
@@ -349,5 +389,26 @@ mod tests {
         assert_eq!(cfg.receiver_id, "punch-clock-01");
         assert_eq!(cfg.timezone_offset_seconds, 28800);
         assert_eq!(cfg.hr.api_key_header.as_deref(), Some("X-Api-Key"));
+    }
+
+    #[test]
+    fn parses_schedule_time() {
+        let cfg: Config = serde_json::from_str(
+            r#"{"cloud":{"auto_upload":{"enabled":true,"time":"01:30"},"auto_download":{"enabled":true,"time":"23:00"}}}"#,
+        )
+        .unwrap();
+        assert!(cfg.cloud.auto_upload.enabled);
+        assert_eq!(cfg.cloud.auto_upload.time, "01:30");
+        assert!(cfg.cloud.auto_download.enabled);
+        assert_eq!(cfg.cloud.auto_download.time, "23:00");
+        assert!(!CloudConfig::default().auto_upload.enabled);
+        // 舊設定（布林 auto_upload／auto_sync／interval_minutes）仍可讀取，排程視為未啟用。
+        let old: Config = serde_json::from_str(
+            r#"{"cloud":{"endpoint_url":"https://x","agent_id":"a1","auto_upload":true,"auto_sync":true,"interval_minutes":60}}"#,
+        )
+        .unwrap();
+        assert_eq!(old.cloud.agent_id, "a1");
+        assert!(!old.cloud.auto_upload.enabled);
+        assert!(!old.cloud.auto_download.enabled);
     }
 }

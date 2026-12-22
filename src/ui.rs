@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::net::{Ipv4Addr, TcpStream};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use iced::widget::{
     button, checkbox, column, container, opaque, pick_list, row, scrollable, stack, text,
@@ -151,8 +151,10 @@ pub struct InitialSettings {
     pub cloud_endpoint: String,
     pub cloud_api_key: String,
     pub cloud_agent_id: String,
-    pub cloud_auto_sync: bool,
-    pub cloud_auto_interval: String,
+    pub cloud_auto_upload_enabled: bool,
+    pub cloud_auto_upload_time: String,
+    pub cloud_auto_download_enabled: bool,
+    pub cloud_auto_download_time: String,
     pub status_line: String,
 }
 
@@ -197,14 +199,28 @@ pub enum Message {
     EditCloudEndpoint(String),
     EditCloudApiKey(String),
     EditCloudAgentId(String),
-    ToggleAutoSync(bool),
-    EditAutoInterval(String),
+    ToggleAutoUpload(bool),
+    EditAutoUploadHour(String),
+    EditAutoUploadMin(String),
+    ToggleAutoDownload(bool),
+    EditAutoDownloadHour(String),
+    EditAutoDownloadMin(String),
     /// 開機自動啟動（直接寫 Windows 登錄檔，不用按儲存）。
     ToggleAutostart(bool),
-    ToggleForceUpload(bool),
     CloudUpload,
-    CloudSync,
+    CloudDownload,
     CloudDone(Result<String, String>),
+    EditUploadAddr(String),
+    UploadFaceOne,
+    /// 單人上傳前檢查完成（位址, 人員＋是否有人臉）。
+    UploadCheckDone(
+        u16,
+        Result<Vec<(punch_writer::ReadUser, bool)>, String>,
+    ),
+    FacePromptCancel,
+    FacePromptConfirm,
+    FacePromptRetry,
+    FaceUploaded(Result<String, String>),
     /// 新增人員後單筆上傳雲端（force=true）。
     PersonUploaded(Result<String, String>),
     RebootClock,
@@ -263,6 +279,13 @@ pub enum Message {
     NamesLoaded(Result<Vec<punch_writer::ReadUser>, String>),
 }
 
+/// 單人人臉上傳的確認彈窗狀態。
+#[derive(Debug, Clone)]
+enum FaceUploadPrompt {
+    Confirm { addr: u16, name: String },
+    NoFace { addr: u16, name: String },
+}
+
 /// 頂部頁籤
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Tab {
@@ -295,15 +318,20 @@ struct App {
     edit_cloud_endpoint: String,
     edit_cloud_api_key: String,
     edit_cloud_agent_id: String,
-    auto_sync: bool,
-    edit_auto_interval: String,
+    auto_upload: bool,
+    edit_auto_upload_hour: String,
+    edit_auto_upload_min: String,
+    last_auto_upload_date: Option<chrono::NaiveDate>,
+    auto_download: bool,
+    edit_auto_download_hour: String,
+    edit_auto_download_min: String,
+    last_auto_download_date: Option<chrono::NaiveDate>,
     /// 目前是否已設定開機自動啟動（以 Windows 登錄檔為準）。
     autostart: bool,
-    last_auto_sync: Instant,
-    /// 定時同步進行中：完成前不再觸發下一輪（同步比間隔久時防無限循環）。
-    auto_sync_running: bool,
-    /// 「上傳卡鐘」是否以卡鐘為準覆蓋雲端（只存本次 session，不寫 config）。
-    force_upload: bool,
+    /// 單一人臉上傳的人員位址。
+    edit_upload_addr: String,
+    /// 單人人臉確認／無人臉重新存取彈窗。
+    face_upload_prompt: Option<FaceUploadPrompt>,
 
     status_line: String,
     test_status: Option<String>,
@@ -420,6 +448,9 @@ fn name_dup<'a>(
 impl App {
     fn new(flags: Flags) -> Self {
         let local_ips = local_ipv4(&flags.initial.punch_clock_ip);
+        let (upload_h, upload_m) = split_hhmm(&flags.initial.cloud_auto_upload_time, "00", "00");
+        let (download_h, download_m) =
+            split_hhmm(&flags.initial.cloud_auto_download_time, "23", "00");
         let mut app = App {
             external: flags.config,
             cfg_path: flags.cfg_path,
@@ -447,12 +478,17 @@ impl App {
             edit_cloud_endpoint: flags.initial.cloud_endpoint,
             edit_cloud_api_key: flags.initial.cloud_api_key,
             edit_cloud_agent_id: flags.initial.cloud_agent_id,
-            auto_sync: flags.initial.cloud_auto_sync,
-            edit_auto_interval: flags.initial.cloud_auto_interval,
-            last_auto_sync: Instant::now(),
-            auto_sync_running: false,
+            auto_upload: flags.initial.cloud_auto_upload_enabled,
+            edit_auto_upload_hour: upload_h,
+            edit_auto_upload_min: upload_m,
+            last_auto_upload_date: None,
+            auto_download: flags.initial.cloud_auto_download_enabled,
+            edit_auto_download_hour: download_h,
+            edit_auto_download_min: download_m,
+            last_auto_download_date: None,
             autostart: crate::autostart::is_enabled(),
-            force_upload: false,
+            edit_upload_addr: String::new(),
+            face_upload_prompt: None,
             status_line: flags.initial.status_line,
             test_status: None,
             last_events: Vec::new(),
@@ -520,23 +556,38 @@ impl App {
                     self.names_requested = true;
                     task = task.chain(self.refresh_names_task());
                 }
-                if self.auto_sync && !self.people_busy && !self.auto_sync_running {
-                    let interval = self
-                        .edit_auto_interval
-                        .trim()
-                        .parse::<u64>()
-                        .unwrap_or(60)
-                        .clamp(1, 1440);
-                    let ready = !self.edit_punch_clock_ip.trim().is_empty()
-                        && !self.edit_cloud_endpoint.trim().is_empty()
-                        && !self.edit_cloud_api_key.trim().is_empty()
-                        && !self.edit_cloud_agent_id.trim().is_empty();
-                    if ready
-                        && self.last_auto_sync.elapsed() >= Duration::from_secs(interval * 60)
+                let now = chrono::Local::now();
+                let today = now.date_naive();
+                let hhmm = now.format("%H:%M").to_string();
+                let ready = !self.edit_punch_clock_ip.trim().is_empty()
+                    && !self.edit_cloud_endpoint.trim().is_empty()
+                    && !self.edit_cloud_api_key.trim().is_empty()
+                    && !self.edit_cloud_agent_id.trim().is_empty();
+                if ready && !self.people_busy && !self.face_upload_prompt.is_some() {
+                    // 每日 HH:MM 排程：只在當下時刻命中時執行，錯過不補跑。
+                    if self.auto_upload
+                        && self.last_auto_upload_date != Some(today)
+                        && compose_hhmm(
+                            &self.edit_auto_upload_hour,
+                            &self.edit_auto_upload_min,
+                        )
+                        .as_deref()
+                            == Some(hhmm.as_str())
                     {
-                        self.last_auto_sync = Instant::now();
-                        self.auto_sync_running = true;
-                        task = task.chain(self.start_cloud(true, false));
+                        self.last_auto_upload_date = Some(today);
+                        task = task.chain(self.start_cloud(false));
+                    }
+                    if self.auto_download
+                        && self.last_auto_download_date != Some(today)
+                        && compose_hhmm(
+                            &self.edit_auto_download_hour,
+                            &self.edit_auto_download_min,
+                        )
+                        .as_deref()
+                            == Some(hhmm.as_str())
+                    {
+                        self.last_auto_download_date = Some(today);
+                        task = task.chain(self.start_cloud(true));
                     }
                 }
                 task
@@ -637,16 +688,28 @@ impl App {
                 self.edit_cloud_agent_id = s;
                 Task::none()
             }
-            Message::ToggleAutoSync(v) => {
-                self.auto_sync = v;
-                self.last_auto_sync = Instant::now();
-                if !v {
-                    self.auto_sync_running = false;
-                }
+            Message::ToggleAutoUpload(v) => {
+                self.auto_upload = v;
                 Task::none()
             }
-            Message::EditAutoInterval(s) => {
-                self.edit_auto_interval = s;
+            Message::EditAutoUploadHour(s) => {
+                self.edit_auto_upload_hour = digits_2(&s);
+                Task::none()
+            }
+            Message::EditAutoUploadMin(s) => {
+                self.edit_auto_upload_min = digits_2(&s);
+                Task::none()
+            }
+            Message::ToggleAutoDownload(v) => {
+                self.auto_download = v;
+                Task::none()
+            }
+            Message::EditAutoDownloadHour(s) => {
+                self.edit_auto_download_hour = digits_2(&s);
+                Task::none()
+            }
+            Message::EditAutoDownloadMin(s) => {
+                self.edit_auto_download_min = digits_2(&s);
                 Task::none()
             }
             Message::ToggleAutostart(v) => {
@@ -663,25 +726,95 @@ impl App {
                 }
                 Task::none()
             }
-            Message::ToggleForceUpload(v) => {
-                self.force_upload = v;
+            Message::EditUploadAddr(s) => {
+                self.edit_upload_addr = s;
                 Task::none()
             }
-            Message::CloudUpload => {
-                let force = self.force_upload;
-                self.start_cloud(false, force)
-            }
-            Message::CloudSync => self.start_cloud(true, false),
-            Message::CloudDone(res) => {
-                self.people_busy = false;
-                // 定時同步完成後才重新計時，避免同步時間超過間隔造成連環觸發。
-                if self.auto_sync_running {
-                    self.auto_sync_running = false;
-                    self.last_auto_sync = Instant::now();
+            Message::UploadFaceOne => {
+                match parse_upload_addr(&self.edit_upload_addr) {
+                    Ok(addr) => self.start_check_upload_person(addr),
+                    Err(e) => {
+                        self.status_line = e;
+                        Task::none()
+                    }
                 }
+            }
+            Message::UploadCheckDone(addr, res) => {
+                self.people_busy = false;
+                match res {
+                    Ok(users) => match users.into_iter().next() {
+                        Some((u, has_face)) => {
+                            let name = u
+                                .name
+                                .filter(|n| !n.trim().is_empty())
+                                .unwrap_or_else(|| u.uid_hex.clone());
+                            if has_face {
+                                self.status_line =
+                                    format!("請確認是否上傳位址 {addr} 的人臉");
+                                self.face_upload_prompt =
+                                    Some(FaceUploadPrompt::Confirm { addr, name });
+                            } else {
+                                self.status_line = format!(
+                                    "位址 {addr} 的人員沒有註冊臉部特徵"
+                                );
+                                self.face_upload_prompt =
+                                    Some(FaceUploadPrompt::NoFace { addr, name });
+                            }
+                        }
+                        None => {
+                            let msg = format!("位址 {addr} 沒有人員");
+                            self.status_line = msg.clone();
+                            self.push_people_log(format!("✗ {msg}"));
+                        }
+                    },
+                    Err(msg) => {
+                        self.status_line = format!("讀取位址 {addr} 失敗：{msg}");
+                        self.push_people_log(format!("✗ 讀取位址 {addr} 失敗：{msg}"));
+                    }
+                }
+                Task::none()
+            }
+            Message::FacePromptCancel => {
+                self.face_upload_prompt = None;
+                self.status_line = "已取消單人人臉上傳".to_string();
+                Task::none()
+            }
+            Message::FacePromptConfirm => {
+                match self.face_upload_prompt.take() {
+                    Some(FaceUploadPrompt::Confirm { addr, .. }) => {
+                        self.start_upload_person(addr)
+                    }
+                    _ => Task::none(),
+                }
+            }
+            Message::FacePromptRetry => {
+                match self.face_upload_prompt.take() {
+                    Some(FaceUploadPrompt::NoFace { addr, .. }) => {
+                        self.start_check_upload_person(addr)
+                    }
+                    _ => Task::none(),
+                }
+            }
+            Message::FaceUploaded(res) => {
+                self.people_busy = false;
                 match res {
                     Ok(msg) => {
-                        self.force_upload = false;
+                        self.status_line = msg.clone();
+                        self.push_people_log(format!("✓ {msg}"));
+                    }
+                    Err(msg) => {
+                        self.status_line = format!("單人上傳失敗：{msg}");
+                        self.push_people_log(format!("✗ 單人上傳失敗：{msg}"));
+                    }
+                }
+                Task::none()
+            }
+            Message::CloudUpload => self.start_cloud(false),
+            Message::CloudDownload => self.start_cloud(true),
+            Message::CloudDone(res) => {
+                self.people_busy = false;
+                match res {
+                    Ok(msg) => {
                         self.status_line = msg.clone();
                         self.push_people_log(format!("✓ {msg}"));
                     }
@@ -754,8 +887,34 @@ impl App {
                 let cloud_endpoint = self.edit_cloud_endpoint.trim().to_string();
                 let cloud_api_key = self.edit_cloud_api_key.trim().to_string();
                 let cloud_agent_id = self.edit_cloud_agent_id.trim().to_string();
-                let auto_sync = self.auto_sync;
-                let auto_interval = self.edit_auto_interval.trim().to_string();
+                let auto_upload = self.auto_upload;
+                let auto_upload_time = match compose_hhmm(
+                    &self.edit_auto_upload_hour,
+                    &self.edit_auto_upload_min,
+                ) {
+                    Some(t) => t,
+                    None => {
+                        self.status_line =
+                            "儲存失敗：定期上傳時間需為 00:00～23:59".to_string();
+                        return Task::none();
+                    }
+                };
+                let auto_download = self.auto_download;
+                let auto_download_time = match compose_hhmm(
+                    &self.edit_auto_download_hour,
+                    &self.edit_auto_download_min,
+                ) {
+                    Some(t) => t,
+                    None => {
+                        self.status_line =
+                            "儲存失敗：定期下載時間需為 00:00～23:59".to_string();
+                        return Task::none();
+                    }
+                };
+                self.edit_auto_upload_hour = auto_upload_time[..2].to_string();
+                self.edit_auto_upload_min = auto_upload_time[3..].to_string();
+                self.edit_auto_download_hour = auto_download_time[..2].to_string();
+                self.edit_auto_download_min = auto_download_time[3..].to_string();
                 Task::perform(
                     async move {
                         save_config(
@@ -771,8 +930,10 @@ impl App {
                             cloud_endpoint,
                             cloud_api_key,
                             cloud_agent_id,
-                            auto_sync,
-                            auto_interval,
+                            auto_upload,
+                            auto_upload_time,
+                            auto_download,
+                            auto_download_time,
                         )
                         .await
                     },
@@ -1173,8 +1334,7 @@ impl App {
                     api_key: Some(self.edit_cloud_api_key.trim().to_string()),
                     agent_id: self.edit_cloud_agent_id.trim().to_string(),
                     timeout_secs: 60,
-                    auto_sync: false,
-                    interval_minutes: 60,
+                    ..Default::default()
                 };
                 self.people_busy = true;
                 let label = if name.is_empty() { "無姓名".to_string() } else { name.clone() };
@@ -1216,7 +1376,10 @@ impl App {
                 let sync_tx = self.clock_sync_tx.clone();
                 Task::perform(
                     async move {
-                        Self::read_people_with_faces_via_worker(&sync_tx, &ip, port).await
+                        Self::read_people_with_faces_via_worker(
+                            &sync_tx, &ip, port, 1, 0x3FFF,
+                        )
+                        .await
                     },
                     Message::PeopleLoaded,
                 )
@@ -1614,7 +1777,7 @@ async fn reboot_via_worker(
         .map_err(|_| "同步 worker 未回應".to_string())?
 }
 
-/// 雲端上傳／同步委託給 clock-sync worker（先釋放 session）。
+/// 雲端上傳／下載委託給 clock-sync worker（先釋放 session）。
 async fn cloud_via_worker(
     sync_tx: &tokio::sync::mpsc::UnboundedSender<crate::ua::ClockSyncCmd>,
     ip: String,
@@ -1622,7 +1785,7 @@ async fn cloud_via_worker(
     cfg: crate::config::CloudConfig,
     classroom: String,
     sync: bool,
-    force: bool,
+    addr: Option<u16>,
 ) -> Result<String, String> {
     let (reply, rx) = tokio::sync::oneshot::channel();
     sync_tx
@@ -1632,13 +1795,13 @@ async fn cloud_via_worker(
             cfg,
             classroom,
             sync,
-            force,
+            addr,
             reply,
         })
         .map_err(|_| "同步 worker 已結束".to_string())?;
     tokio::time::timeout(Duration::from_secs(3600), rx)
         .await
-        .map_err(|_| "雲端同步逾時（3600 秒）".to_string())?
+        .map_err(|_| "雲端操作逾時（3600 秒）".to_string())?
         .map_err(|_| "同步 worker 未回應".to_string())?
 }
 
@@ -1669,14 +1832,16 @@ async fn read_people_with_faces_via_worker(
     sync_tx: &tokio::sync::mpsc::UnboundedSender<crate::ua::ClockSyncCmd>,
     ip: &str,
     port: u16,
+    start: u16,
+    end: u16,
 ) -> Result<Vec<(punch_writer::ReadUser, bool)>, String> {
     let (reply, rx) = tokio::sync::oneshot::channel();
     sync_tx
         .send(crate::ua::ClockSyncCmd::ReadPeopleWithFaces {
             ip: ip.to_string(),
             port,
-            start: 1,
-            end: 0x3FFF,
+            start,
+            end,
             reply,
         })
         .map_err(|_| "同步 worker 已結束".to_string())?;
@@ -1721,7 +1886,59 @@ async fn read_via_worker(
         }
     }
 
-    fn start_cloud(&mut self, sync: bool, force_btn: bool) -> Task<Message> {
+    fn cloud_target(&self) -> Result<(String, u16, crate::config::CloudConfig, String), String> {
+        let ip = self.edit_punch_clock_ip.trim().to_string();
+        if ip.is_empty() {
+            return Err("錯誤：請先在「設定」填寫卡鐘 IP".to_string());
+        }
+        let port = self.edit_port.trim().parse().unwrap_or(1621);
+        let endpoint = self.edit_cloud_endpoint.trim().to_string();
+        let key = self.edit_cloud_api_key.trim().to_string();
+        let agent_id = self.edit_cloud_agent_id.trim().to_string();
+        if endpoint.is_empty() || key.is_empty() || agent_id.is_empty() {
+            return Err(
+                "錯誤：請先在「設定」填寫卡鐘服務 Endpoint／API Key／Agent ID".to_string(),
+            );
+        }
+        let cfg = crate::config::CloudConfig {
+            endpoint_url: Some(endpoint),
+            api_key: Some(key),
+            agent_id,
+            timeout_secs: 300,
+            ..Default::default()
+        };
+        Ok((ip, port, cfg, self.edit_classroom.trim().to_string()))
+    }
+
+    fn start_cloud(&mut self, download: bool) -> Task<Message> {
+        if self.people_busy {
+            return Task::none();
+        }
+        let (ip, port, cfg, classroom) = match self.cloud_target() {
+            Ok(v) => v,
+            Err(e) => {
+                self.status_line = e;
+                return Task::none();
+            }
+        };
+        self.people_busy = true;
+        self.status_line = if download {
+            "正在下載雲端名冊並寫入卡鐘…".to_string()
+        } else {
+            "正在上傳卡鐘人員與人臉（以本機為準）…".to_string()
+        };
+        let sync_tx = self.clock_sync_tx.clone();
+        Task::perform(
+            async move {
+                Self::cloud_via_worker(&sync_tx, ip, port, cfg, classroom, download, None)
+                    .await
+            },
+            Message::CloudDone,
+        )
+    }
+
+    /// 單人上傳前先讀該位址人員與是否有人臉，再跳確認彈窗。
+    fn start_check_upload_person(&mut self, addr: u16) -> Task<Message> {
         if self.people_busy {
             return Task::none();
         }
@@ -1731,38 +1948,48 @@ async fn read_via_worker(
             return Task::none();
         }
         let port = self.edit_port.trim().parse().unwrap_or(1621);
-        let endpoint = self.edit_cloud_endpoint.trim().to_string();
-        let key = self.edit_cloud_api_key.trim().to_string();
-        let agent_id = self.edit_cloud_agent_id.trim().to_string();
-        if endpoint.is_empty() || key.is_empty() || agent_id.is_empty() {
-            self.status_line =
-                "錯誤：請先在「設定」填寫卡鐘服務 Endpoint／API Key／Agent ID".to_string();
-            return Task::none();
-        }
-        let cfg = crate::config::CloudConfig {
-            endpoint_url: Some(endpoint),
-            api_key: Some(key),
-            agent_id,
-            timeout_secs: 300,
-            auto_sync: false,
-            interval_minutes: 60,
-        };
-        let classroom = self.edit_classroom.trim().to_string();
-        let force = !sync && force_btn;
         self.people_busy = true;
-        self.status_line = if sync {
-            "正在同步卡鐘（上傳＋下載＋套用）…".to_string()
-        } else if force {
-            "正在上傳卡鐘人員與人臉（以本機為準，覆蓋雲端）…".to_string()
-        } else {
-            "正在上傳卡鐘人員與人臉…".to_string()
-        };
+        self.face_upload_prompt = None;
+        self.status_line = format!("正在讀取位址 {addr} 的人員與人臉 …");
         let sync_tx = self.clock_sync_tx.clone();
         Task::perform(
             async move {
-                Self::cloud_via_worker(&sync_tx, ip, port, cfg, classroom, sync, force).await
+                Self::read_people_with_faces_via_worker(&sync_tx, &ip, port, addr, addr)
+                    .await
             },
-            Message::CloudDone,
+            move |res| Message::UploadCheckDone(addr, res),
+        )
+    }
+
+    /// 只讀取指定位址的人員＋人臉，上傳雲端（一律以卡鐘為準）。
+    fn start_upload_person(&mut self, addr: u16) -> Task<Message> {
+        if self.people_busy {
+            return Task::none();
+        }
+        let (ip, port, cfg, classroom) = match self.cloud_target() {
+            Ok(v) => v,
+            Err(e) => {
+                self.status_line = e;
+                return Task::none();
+            }
+        };
+        self.people_busy = true;
+        self.status_line = format!("正在讀取位址 {addr} 的人員與人臉並上傳雲端 …");
+        let sync_tx = self.clock_sync_tx.clone();
+        Task::perform(
+            async move {
+                Self::cloud_via_worker(
+                    &sync_tx,
+                    ip,
+                    port,
+                    cfg,
+                    classroom,
+                    false,
+                    Some(addr),
+                )
+                .await
+            },
+            Message::FaceUploaded,
         )
     }
 
@@ -1787,14 +2014,13 @@ async fn read_via_worker(
             api_key: Some(key),
             agent_id,
             timeout_secs: 60,
-            auto_sync: false,
-            interval_minutes: 60,
+            ..Default::default()
         };
         let classroom = self.edit_classroom.trim().to_string();
         self.push_people_log(format!("正在上傳 {} 人至雲端 …", people.len()));
         Task::perform(
             async move {
-                let results = crate::cloud::upload(&cfg, &classroom, &people, true).await?;
+                let results = crate::cloud::upload(&cfg, &classroom, &people).await?;
                 let count = |s: &str| results.iter().filter(|r| r.status == s).count();
                 Ok::<String, String>(format!(
                     "雲端上傳：新增 {}、更新 {}、未變更 {}",
@@ -1856,9 +2082,59 @@ async fn read_via_worker(
 
         if self.people_busy {
             stack([base, opaque(self.busy_overlay())]).into()
+        } else if let Some(prompt) = &self.face_upload_prompt {
+            stack([base, opaque(self.face_prompt_overlay(prompt))]).into()
         } else {
             base
         }
+    }
+
+    /// 單人人臉上傳的確認彈窗遮罩。
+    fn face_prompt_overlay(
+        &self,
+        prompt: &FaceUploadPrompt,
+    ) -> Element<'_, Message, Theme, iced::Renderer> {
+        let (message, confirm_label, confirm_msg) = match prompt {
+            FaceUploadPrompt::Confirm { addr, name } => (
+                format!("確定要上傳「{name}」（位址 {addr}）的臉部特徵到雲端嗎？"),
+                "確定",
+                Message::FacePromptConfirm,
+            ),
+            FaceUploadPrompt::NoFace { addr, name } => (
+                format!("「{name}」（位址 {addr}）沒有註冊臉部特徵，是否重新存取？"),
+                "重新存取",
+                Message::FacePromptRetry,
+            ),
+        };
+        let card = container(
+            column![
+                text(message).size(17),
+                row![
+                    button("取消")
+                        .on_press(Message::FacePromptCancel)
+                        .style(button::secondary),
+                    button(confirm_label).on_press(confirm_msg),
+                ]
+                .spacing(12)
+                .align_y(Alignment::Center),
+            ]
+            .spacing(16)
+            .align_x(Alignment::Center),
+        )
+        .padding(24)
+        .max_width(560.0)
+        .style(container::rounded_box);
+
+        container(card)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .center_x(Length::Fill)
+            .center_y(Length::Fill)
+            .style(|_theme| container::Style {
+                background: Some(iced::Color::from_rgba(0.0, 0.0, 0.0, 0.45).into()),
+                ..container::Style::default()
+            })
+            .into()
     }
 
     /// 卡鐘操作中的遮罩：擋住所有點擊，顯示目前進度。
@@ -2065,11 +2341,18 @@ async fn read_via_worker(
             ]
             .spacing(8),
             row![
-                self.action_button("上傳卡鐘", Message::CloudUpload),
-                self.action_button("同步卡鐘", Message::CloudSync),
-                checkbox(self.force_upload).on_toggle(Message::ToggleForceUpload),
-                text("以本機為準（覆蓋雲端姓名／人臉）").size(12),
-                text("雲端人員＋人臉").size(12),
+                self.action_button("上傳卡鐘（卡鐘→雲端）", Message::CloudUpload),
+                self.action_button("下載雲端（寫入卡鐘）", Message::CloudDownload),
+                text("上傳一律以本機為準；下載只新增／更新，不刪卡鐘多出的人").size(12),
+            ]
+            .spacing(8),
+            row![
+                text("單人人臉 位址"),
+                text_input("例：17", &self.edit_upload_addr)
+                    .on_input(Message::EditUploadAddr)
+                    .width(Length::Fixed(90.0)),
+                self.action_button("只上傳此人（含人臉）", Message::UploadFaceOne),
+                text("只讀該位址＋人臉，以本機為準覆蓋雲端").size(12),
             ]
             .spacing(8),
             text("批次匯入格式：每行 ─ 卡號,姓名（姓名可省略）；卡號為 `site:card` 或 16碼 HEX；檔案支援 UTF-8 / Big5")
@@ -2220,7 +2503,7 @@ async fn read_via_worker(
                     .on_input(Message::EditHrApiKey),
             ]
             .spacing(8),
-            text("卡鐘雲端服務（人員／人臉同步）").size(18),
+            text("卡鐘雲端服務（人員／人臉上傳與下載）").size(18),
             row![
                 text("Endpoint "),
                 text_input("https://api.hsedu.com.tw/clock", &self.edit_cloud_endpoint)
@@ -2242,13 +2525,29 @@ async fn read_via_worker(
             ]
             .spacing(8),
             row![
-                checkbox(self.auto_sync).on_toggle(Message::ToggleAutoSync),
-                text("定時同步卡鐘（上傳＋下載套用）"),
-                text("每"),
-                text_input("60", &self.edit_auto_interval)
-                    .on_input(Message::EditAutoInterval)
-                    .width(Length::Fixed(80.0)),
-                text("分鐘（預設不啟用）"),
+                checkbox(self.auto_upload).on_toggle(Message::ToggleAutoUpload),
+                text("定期上傳（卡鐘→雲端）每日"),
+                text_input("00", &self.edit_auto_upload_hour)
+                    .on_input(Message::EditAutoUploadHour)
+                    .width(Length::Fixed(44.0)),
+                text("時"),
+                text_input("00", &self.edit_auto_upload_min)
+                    .on_input(Message::EditAutoUploadMin)
+                    .width(Length::Fixed(44.0)),
+                text("分（錯過不補跑；預設不啟用）"),
+            ]
+            .spacing(8),
+            row![
+                checkbox(self.auto_download).on_toggle(Message::ToggleAutoDownload),
+                text("定期下載（雲端→卡鐘）每日"),
+                text_input("23", &self.edit_auto_download_hour)
+                    .on_input(Message::EditAutoDownloadHour)
+                    .width(Length::Fixed(44.0)),
+                text("時"),
+                text_input("00", &self.edit_auto_download_min)
+                    .on_input(Message::EditAutoDownloadMin)
+                    .width(Length::Fixed(44.0)),
+                text("分（錯過不補跑；預設不啟用）"),
             ]
             .spacing(8),
             row![
@@ -2298,6 +2597,57 @@ fn added_people(outcomes: &[punch_writer::WriteOutcome]) -> Vec<crate::cloud::Sn
 }
 
 /// 監控頁單筆刷卡文字：有姓名時 `時間  姓名 (UID)  事件  來自 IP`。
+/// 時／分輸入防呆：只留數字並最多 2 碼。
+fn digits_2(s: &str) -> String {
+    s.chars().filter(char::is_ascii_digit).take(2).collect()
+}
+
+/// 把時／分欄位組成 HH:MM（單碼自動補零）；空白或超出範圍回 None。
+fn compose_hhmm(hour: &str, min: &str) -> Option<String> {
+    let hd = digits_2(hour);
+    let md = digits_2(min);
+    if hd.is_empty() || md.is_empty() {
+        return None;
+    }
+    let h: u32 = hd.parse().ok()?;
+    let m: u32 = md.parse().ok()?;
+    (h <= 23 && m <= 59).then(|| format!("{h:02}:{m:02}"))
+}
+
+/// 讀取設定中的 HH:MM 並拆成時／分欄位。
+fn split_hhmm(time: &str, def_hour: &str, def_min: &str) -> (String, String) {
+    match time.split_once(':') {
+        Some((h, m)) => {
+            let (h, m) = (digits_2(h), digits_2(m));
+            (
+                if h.is_empty() { def_hour.to_string() } else { h },
+                if m.is_empty() { def_min.to_string() } else { m },
+            )
+        }
+        None => (def_hour.to_string(), def_min.to_string()),
+    }
+}
+
+/// 排程時間格式：嚴格 HH:MM（00:00～23:59）。
+fn valid_hhmm(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 5
+        && b[2] == b':'
+        && b[..2].iter().all(u8::is_ascii_digit)
+        && b[3..].iter().all(u8::is_ascii_digit)
+        && s[..2].parse::<u32>().is_ok_and(|h| h <= 23)
+        && s[3..].parse::<u32>().is_ok_and(|m| m <= 59)
+}
+
+/// 單人上傳位址欄：只接受 1~16383 的數字。
+fn parse_upload_addr(s: &str) -> Result<u16, String> {
+    match s.trim().parse::<u16>() {
+        Ok(a) if (1..=0x3FFF).contains(&a) => Ok(a),
+        Ok(a) => Err(format!("錯誤：人員位址需為 1~16383，收到 {a}")),
+        Err(_) => Err("錯誤：請填寫要上傳的人員位址（1~16383 的數字）".to_string()),
+    }
+}
+
 fn format_event(name: Option<&str>, time: &str, uid: &str, event: &str, ip: &str) -> String {
     match name {
         Some(n) => format!("{time}  {n} ({uid})  {event}  來自 {ip}"),
@@ -2319,9 +2669,18 @@ async fn save_config(
     cloud_endpoint: String,
     cloud_api_key: String,
     cloud_agent_id: String,
-    auto_sync: bool,
-    auto_interval: String,
+    auto_upload: bool,
+    auto_upload_time: String,
+    auto_download: bool,
+    auto_download_time: String,
 ) -> Result<(), String> {
+    for (label, t) in [("定期上傳", &auto_upload_time), ("定期下載", &auto_download_time)] {
+        if !valid_hhmm(t) {
+            return Err(format!(
+                "{label} 時間格式需為 HH:MM（例如 00:00），收到 {t:?}"
+            ));
+        }
+    }
     let mut cfg = external.write().await;
 
     cfg.punch_clock.ip = Some(punch_ip.clone());
@@ -2368,10 +2727,14 @@ async fn save_config(
     if !cloud_agent_id.is_empty() {
         cfg.cloud.agent_id = cloud_agent_id;
     }
-    cfg.cloud.auto_sync = auto_sync;
-    if let Ok(v) = auto_interval.parse::<u64>() {
-        cfg.cloud.interval_minutes = v.clamp(1, 1440);
-    }
+    cfg.cloud.auto_upload = crate::config::ScheduleConfig {
+        enabled: auto_upload,
+        time: auto_upload_time,
+    };
+    cfg.cloud.auto_download = crate::config::ScheduleConfig {
+        enabled: auto_download,
+        time: auto_download_time,
+    };
     drop(cfg);
 
     // persist to disk
@@ -2462,6 +2825,51 @@ mod added_people_tests {
         o.clear_face = true;
         let people = added_people(&[o]);
         assert!(people[0].clear_face);
+    }
+}
+
+#[cfg(test)]
+mod schedule_time_tests {
+    use super::{compose_hhmm, digits_2, split_hhmm, valid_hhmm};
+
+    #[test]
+    fn accepts_only_strict_hhmm() {
+        assert!(valid_hhmm("00:00"));
+        assert!(valid_hhmm("23:59"));
+        assert!(!valid_hhmm("24:00"));
+        assert!(!valid_hhmm("0:00"));
+        assert!(!valid_hhmm("23:60"));
+        assert!(!valid_hhmm(""));
+        assert!(!valid_hhmm("ab:cd"));
+    }
+
+    #[test]
+    fn filters_non_digits_and_composes_time() {
+        assert_eq!(digits_2("a1b2c3"), "12");
+        assert_eq!(digits_2("０９"), "");
+        assert_eq!(digits_2("12:34"), "12");
+        assert_eq!(compose_hhmm("9", "5").as_deref(), Some("09:05"));
+        assert_eq!(compose_hhmm("23", "59").as_deref(), Some("23:59"));
+        assert_eq!(compose_hhmm("24", "00"), None);
+        assert_eq!(compose_hhmm("", "00"), None);
+        assert_eq!(compose_hhmm("00", "60"), None);
+        assert_eq!(split_hhmm("07:30", "00", "00"), ("07".into(), "30".into()));
+        assert_eq!(split_hhmm("", "23", "00"), ("23".into(), "00".into()));
+    }
+}
+
+#[cfg(test)]
+mod upload_addr_tests {
+    use super::parse_upload_addr;
+
+    #[test]
+    fn parses_only_valid_addr() {
+        assert_eq!(parse_upload_addr(" 17 "), Ok(17));
+        assert_eq!(parse_upload_addr("16383"), Ok(16383));
+        assert!(parse_upload_addr("").is_err());
+        assert!(parse_upload_addr("0").is_err());
+        assert!(parse_upload_addr("16384").is_err());
+        assert!(parse_upload_addr("abc").is_err());
     }
 }
 

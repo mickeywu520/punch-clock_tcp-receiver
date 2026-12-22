@@ -875,11 +875,35 @@ pub async fn read_users(
     Ok(users)
 }
 
-/// 8FH 0x33 讀取單一人臉模板（784 bytes，4 段，每段間隔 500ms）。
-pub async fn read_face(ip: &str, port: u16, did: u8, addr: u16) -> Result<Vec<u8>, String> {
+/// 卡鐘只接受單一 master：前一個連線關閉後立刻重連，新連線可能被接受但不回覆
+/// （實測逐位址讀人臉會出現 0x05 與逾時交錯）。人臉指令開新連線前固定等 500ms。
+async fn open_face_conn(ip: &str, port: u16, did: u8) -> Result<Conn, String> {
+    tokio::time::sleep(FACE_GAP).await;
     let mut conn = Conn::open(ip, port).await?;
     warm_up(&mut conn, did, OP_TIMEOUT).await?;
-    read_face_on(&mut conn, did, addr).await
+    Ok(conn)
+}
+
+/// 8FH 0x33 讀取單一人臉模板（784 bytes，4 段，每段間隔 500ms）。
+/// 任何失敗（含 0x05／逾時）都重連再試一次：舊 log 顯示新連線可能被交錯給 0x05。
+pub async fn read_face(ip: &str, port: u16, did: u8, addr: u16) -> Result<Vec<u8>, String> {
+    let mut last_err = String::new();
+    for attempt in 1..=2 {
+        let res = match open_face_conn(ip, port, did).await {
+            Ok(mut conn) => read_face_on(&mut conn, did, addr).await,
+            Err(e) => Err(e),
+        };
+        match res {
+            Ok(f) => return Ok(f),
+            Err(e) => last_err = e,
+        }
+        if attempt == 1 {
+            diag(&format!(
+                "read face addr={addr} retry after failure: {last_err}"
+            ));
+        }
+    }
+    Err(last_err)
 }
 
 async fn read_face_on(conn: &mut Conn, did: u8, addr: u16) -> Result<Vec<u8>, String> {
@@ -893,7 +917,7 @@ async fn read_face_on(conn: &mut Conn, did: u8, addr: u16) -> Result<Vec<u8>, St
         data.extend_from_slice(&size.to_be_bytes());
         let pkt = build_large(did, CMD_FACE, &data);
         let started = std::time::Instant::now();
-        let r = conn.request(&pkt, OP_TIMEOUT).await;
+        let r = conn.request(&pkt, Duration::from_secs(5)).await;
         let ms = started.elapsed().as_millis();
         match &r {
             Ok(p) if p.cmd == CMD_DATA => diag(&format!(
@@ -930,26 +954,86 @@ async fn read_face_on(conn: &mut Conn, did: u8, addr: u16) -> Result<Vec<u8>, St
     Ok(out)
 }
 
-/// 探測某位址是否已有人臉（0x33 第一段，不讀完整模板）。
-pub async fn has_face(ip: &str, port: u16, did: u8, addr: u16) -> bool {
-    let mut conn = match Conn::open(ip, port).await {
-        Ok(c) => c,
-        Err(_) => return false,
-    };
-    if warm_up(&mut conn, did, OP_TIMEOUT).await.is_err() {
-        return false;
+/// 同一條暖機連線依序讀取多個人臉（卡鐘只接受單一 master：逐人開新連線會
+/// 出現 0x05／逾時交錯）。逾時等連線層錯誤才丟掉連線、間隔 500ms 重連；
+/// 0x05 可能只是該位址沒臉，先在原連線再確認一次。
+pub async fn read_faces(
+    ip: &str,
+    port: u16,
+    did: u8,
+    addrs: &[u16],
+) -> Result<Vec<(u16, Result<Vec<u8>, String>)>, String> {
+    let mut out = Vec::with_capacity(addrs.len());
+    let mut conn: Option<Conn> = None;
+    for &addr in addrs {
+        let mut last_err = String::new();
+        let mut got = None;
+        for _ in 0..2 {
+            if conn.is_none() {
+                // 打不開連線就整批失敗，避免靜默把人臉當成沒有而上傳 null。
+                conn = Some(open_face_conn(ip, port, did).await?);
+            }
+            let c = conn.as_mut().expect("conn just opened");
+            match read_face_on(c, did, addr).await {
+                Ok(f) => {
+                    got = Some(f);
+                    break;
+                }
+                Err(e) => {
+                    let nack = e.contains("回覆 0x05");
+                    last_err = e;
+                    if !nack {
+                        conn = None;
+                    }
+                }
+            }
+        }
+        out.push((addr, got.ok_or(last_err)));
     }
-    let mut data = vec![FACE_READ];
-    data.extend_from_slice(&u32::from(addr).to_be_bytes());
-    data.extend_from_slice(&0u16.to_be_bytes());
-    data.extend_from_slice(&(FACE_CHUNK as u16).to_be_bytes());
-    match conn
-        .request(&build_large(did, CMD_FACE, &data), OP_TIMEOUT)
-        .await
-    {
-        Ok(r) => r.cmd == CMD_DATA && r.data.len() > 1,
-        Err(_) => false,
+    Ok(out)
+}
+
+/// 同一條連線探測多個位址是否有人臉（0x33 第一段，不讀完整模板）。
+/// 連線打不開時其餘直接判無臉，不拖慢清單載入。
+pub async fn probe_faces(ip: &str, port: u16, did: u8, addrs: &[u16]) -> Vec<(u16, bool)> {
+    let mut out = Vec::with_capacity(addrs.len());
+    let mut conn: Option<Conn> = None;
+    for (i, &addr) in addrs.iter().enumerate() {
+        let mut data = vec![FACE_READ];
+        data.extend_from_slice(&u32::from(addr).to_be_bytes());
+        data.extend_from_slice(&0u16.to_be_bytes());
+        data.extend_from_slice(&(FACE_CHUNK as u16).to_be_bytes());
+        let pkt = build_large(did, CMD_FACE, &data);
+        let mut has = false;
+        let mut dead = false;
+        for _ in 0..2 {
+            if conn.is_none() {
+                match open_face_conn(ip, port, did).await {
+                    Ok(c) => conn = Some(c),
+                    Err(_) => {
+                        dead = true;
+                        break;
+                    }
+                }
+            }
+            let c = conn.as_mut().expect("conn just opened");
+            match c.request(&pkt, OP_TIMEOUT).await {
+                Ok(r) if r.cmd == CMD_DATA && r.data.len() > 1 => {
+                    has = true;
+                    break;
+                }
+                Ok(r) if r.cmd == ECHO_NACK => break,
+                Ok(_) => conn = None,
+                Err(_) => conn = None,
+            }
+        }
+        out.push((addr, has));
+        if dead {
+            out.extend(addrs[i + 1..].iter().map(|&a| (a, false)));
+            break;
+        }
     }
+    out
 }
 
 /// 8FH 0x32 + 0x34 寫入單一人臉模板；寫入前一定先刪除。
@@ -966,8 +1050,7 @@ pub async fn write_face(
             blob.len()
         ));
     }
-    let mut conn = Conn::open(ip, port).await?;
-    warm_up(&mut conn, did, OP_TIMEOUT).await?;
+    let mut conn = open_face_conn(ip, port, did).await?;
 
     let started = std::time::Instant::now();
     let r = conn
