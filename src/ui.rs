@@ -25,6 +25,7 @@ use iced::{Alignment, Element, Font, Length, Size, Subscription, Task, Theme};
 use crate::config::Config;
 use crate::punch_writer;
 use crate::tray;
+use crate::{styles, theme};
 use tracing::info;
 
 // ---------------------------------------------------------------------------
@@ -236,6 +237,7 @@ pub enum Message {
     RecentAction(text_editor::Action),
     // 頁籤與人員管理
     TabSelected(Tab),
+    SettingsTabSelected(SettingsTab),
     EditCard(String),
     EditName(String),
     EditAddr(String),
@@ -295,8 +297,20 @@ pub enum Tab {
     Settings,
 }
 
+/// 設定頁子分頁
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SettingsTab {
+    #[default]
+    Clock,
+    Cloud,
+    Schedule,
+}
+
 /// 通行模式下拉選項（順序與 `punch_writer::AccessMode` 對應）
 const MODE_OPTIONS: [&str; 3] = ["卡片驗證", "卡片或密碼", "卡片+密碼"];
+
+/// UI 畫面元件的固定型別別名。
+type UiElement<'a> = Element<'a, Message, Theme, iced::Renderer>;
 
 struct App {
     external: Arc<tokio::sync::RwLock<Config>>,
@@ -374,6 +388,10 @@ struct App {
     tray: Option<tray::TrayHandle>,
     window_id: Option<window::Id>,
     force_quit: bool,
+    /// 自訂深色 Theme（色票集中在 theme.rs）。
+    theme: Theme,
+    /// 設定頁目前子分頁。
+    settings_tab: SettingsTab,
 }
 
 pub fn run(flags: Flags) -> iced::Result {
@@ -392,17 +410,18 @@ pub fn run(flags: Flags) -> iced::Result {
     iced::application(boot, App::update, App::view)
         .title("打卡機中轉程式 (Punch Clock Receiver)")
         .subscription(App::subscription)
-        .theme(Theme::Dark)
+        .theme(|app: &App| app.theme.clone())
         // 視窗標題列／工作列圖示沿用 tray 圖示，避免左上角出現 iced 預設圖示。
         .window(window::Settings {
             icon: window::icon::from_rgba(tray::icon_rgba(), tray::ICON_SIZE, tray::ICON_SIZE).ok(),
+            min_size: Some(Size::new(1024.0, 620.0)),
             ..Default::default()
         })
         // 方案 A：不讓 X 直接關閉程式，改由 `window::Event::CloseRequested`
         // 收進工作匣（tray）；真正離開走 tray 選單「離開程式」→ `window::close`
         .exit_on_close_request(false)
         .default_font(default_font())
-        .window_size(Size::new(780.0, 700.0))
+        .window_size(Size::new(1180.0, 680.0))
         .resizable(true)
         .run()
 }
@@ -516,6 +535,8 @@ impl App {
             tray: None,
             window_id: None,
             force_quit: false,
+            theme: theme::app_theme(),
+            settings_tab: SettingsTab::default(),
         };
         // 工作匣圖示必須在有 win32 message pump 的執行緒建立（= iced 主執行緒）。
         match tray::build_tray() {
@@ -996,6 +1017,10 @@ impl App {
                 self.delete_armed = false;
                 self.row_delete = None;
                 self.reboot_armed = false;
+                Task::none()
+            }
+            Message::SettingsTabSelected(tab) => {
+                self.settings_tab = tab;
                 Task::none()
             }
             // -- 人員管理 --
@@ -2039,26 +2064,37 @@ async fn read_via_worker(
         Subscription::batch([tick, win_events])
     }
 
-    fn view(&self) -> Element<'_, Message, Theme, iced::Renderer> {
+    fn view(&self) -> UiElement<'_> {
+        let clock_online = self.clock_online
+            || self
+                .active_devices
+                .lock()
+                .map(|m| !m.is_empty())
+                .unwrap_or(false);
+        let status_dot = text("●").size(14).color(if clock_online {
+            theme::STATUS_OK
+        } else {
+            theme::STATUS_WARN
+        });
+
         let header = row![
             column![
-                text("打卡機中轉程式").size(22),
-                text("等待卡鐘連線 → 轉拋到 GCP").size(14),
+                row![text("打卡機中轉程式").size(22), status_dot]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                text("卡鐘 → GCP / 人資同步")
+                    .size(12)
+                    .color(theme::TEXT_SECONDARY),
             ]
-            .spacing(4),
-            text("關閉視窗＝收進工作匣").size(12),
+            .spacing(2),
+            text("關閉視窗＝收進工作匣")
+                .size(12)
+                .color(theme::TEXT_MUTED),
             text("").width(Length::Fill),
-            text(current_version()).size(13),
-        ]
-        .align_y(Alignment::Center)
-        .spacing(16);
-
-        let tab_bar = row![
-            self.tab_button("監控", Tab::Monitor),
-            self.tab_button("人員管理", Tab::People),
-            self.tab_button("設定", Tab::Settings),
-            text("").width(Length::Fill),
-            self.action_button(
+            text(current_version())
+                .size(12)
+                .color(theme::TEXT_SECONDARY),
+            self.danger_button(
                 if self.reboot_armed {
                     "確認重開機"
                 } else {
@@ -2067,7 +2103,15 @@ async fn read_via_worker(
                 Message::RebootClock,
             ),
         ]
-        .spacing(8);
+        .align_y(Alignment::Center)
+        .spacing(14);
+
+        let tab_bar = row![
+            self.tab_button("監控", Tab::Monitor),
+            self.tab_button("人員管理", Tab::People),
+            self.tab_button("設定", Tab::Settings),
+        ]
+        .spacing(6);
 
         let content = match self.tab {
             Tab::Monitor => self.monitor_view(),
@@ -2075,10 +2119,16 @@ async fn read_via_worker(
             Tab::Settings => self.settings_view(),
         };
 
-        let base: Element<'_, Message, Theme, iced::Renderer> = column![header, tab_bar, content]
-            .spacing(12)
-            .padding(16)
-            .into();
+        let base: UiElement<'_> = container(
+            column![header, tab_bar, content]
+                .spacing(12)
+                .height(Length::Fill),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .padding(16)
+        .style(styles::app_root)
+        .into();
 
         if self.people_busy {
             stack([base, opaque(self.busy_overlay())]).into()
@@ -2090,10 +2140,7 @@ async fn read_via_worker(
     }
 
     /// 單人人臉上傳的確認彈窗遮罩。
-    fn face_prompt_overlay(
-        &self,
-        prompt: &FaceUploadPrompt,
-    ) -> Element<'_, Message, Theme, iced::Renderer> {
+    fn face_prompt_overlay(&self, prompt: &FaceUploadPrompt) -> UiElement<'_> {
         let (message, confirm_label, confirm_msg) = match prompt {
             FaceUploadPrompt::Confirm { addr, name } => (
                 format!("確定要上傳「{name}」（位址 {addr}）的臉部特徵到雲端嗎？"),
@@ -2110,10 +2157,14 @@ async fn read_via_worker(
             column![
                 text(message).size(17),
                 row![
-                    button("取消")
-                        .on_press(Message::FacePromptCancel)
-                        .style(button::secondary),
-                    button(confirm_label).on_press(confirm_msg),
+                    button(text("取消").size(13))
+                        .padding([8, 14])
+                        .style(styles::secondary)
+                        .on_press(Message::FacePromptCancel),
+                    button(text(confirm_label).size(13))
+                        .padding([8, 14])
+                        .style(styles::primary)
+                        .on_press(confirm_msg),
                 ]
                 .spacing(12)
                 .align_y(Alignment::Center),
@@ -2123,22 +2174,19 @@ async fn read_via_worker(
         )
         .padding(24)
         .max_width(560.0)
-        .style(container::rounded_box);
+        .style(styles::modal);
 
         container(card)
             .width(Length::Fill)
             .height(Length::Fill)
             .center_x(Length::Fill)
             .center_y(Length::Fill)
-            .style(|_theme| container::Style {
-                background: Some(iced::Color::from_rgba(0.0, 0.0, 0.0, 0.45).into()),
-                ..container::Style::default()
-            })
+            .style(styles::scrim)
             .into()
     }
 
     /// 卡鐘操作中的遮罩：擋住所有點擊，顯示目前進度。
-    fn busy_overlay(&self) -> Element<'_, Message, Theme, iced::Renderer> {
+    fn busy_overlay(&self) -> UiElement<'_> {
         let card = container(
             column![
                 text("Loading...").size(26),
@@ -2149,64 +2197,94 @@ async fn read_via_worker(
         )
         .padding(24)
         .max_width(560.0)
-        .style(container::rounded_box);
+        .style(styles::modal);
 
         container(card)
             .width(Length::Fill)
             .height(Length::Fill)
             .center_x(Length::Fill)
             .center_y(Length::Fill)
-            .style(|_theme| container::Style {
-                background: Some(iced::Color::from_rgba(0.0, 0.0, 0.0, 0.45).into()),
-                ..container::Style::default()
-            })
+            .style(styles::scrim)
             .into()
     }
 
-    fn tab_button(&self, label: &'static str, tab: Tab) -> Element<'_, Message, Theme, iced::Renderer> {
+    fn tab_button(&self, label: &'static str, tab: Tab) -> UiElement<'_> {
         let selected = self.tab == tab;
-        let btn = button(text(label)).on_press(Message::TabSelected(tab));
-        if selected {
-            btn.style(button::primary).into()
-        } else {
-            btn.style(button::secondary).into()
-        }
+        button(text(label).size(14))
+            .padding([8, 16])
+            .style(styles::tab(selected))
+            .on_press(Message::TabSelected(tab))
+            .into()
     }
 
-    /// 人員管理頁的按鈕：處理中時不綁 on_press，自動變灰。
-    fn action_button(
+    /// 人員管理頁的次要按鈕：處理中時不綁 on_press，自動變灰。
+    fn action_button_with(
         &self,
         label: &'static str,
         msg: Message,
-    ) -> Element<'_, Message, Theme, iced::Renderer> {
+        style: fn(&Theme, button::Status) -> button::Style,
+    ) -> UiElement<'_> {
+        let btn = button(text(label).size(13))
+            .padding([8, 14])
+            .style(style);
         if self.people_busy {
-            button(label).into()
+            btn.into()
         } else {
-            button(label).on_press(msg).into()
+            btn.on_press(msg).into()
         }
+    }
+
+    fn action_button(&self, label: &'static str, msg: Message) -> UiElement<'_> {
+        self.action_button_with(label, msg, styles::secondary)
+    }
+
+    fn primary_button(&self, label: &'static str, msg: Message) -> UiElement<'_> {
+        self.action_button_with(label, msg, styles::primary)
+    }
+
+    fn danger_button(&self, label: &'static str, msg: Message) -> UiElement<'_> {
+        self.action_button_with(label, msg, styles::danger)
     }
 
     /// 刪除鈕：雲端刪除提示未回答前停用，避免下一次刪除把提示清掉。
-    fn delete_button(
-        &self,
-        label: &'static str,
-        msg: Message,
-    ) -> Element<'_, Message, Theme, iced::Renderer> {
-        if self.people_busy || self.cloud_delete_prompt.is_some() {
-            button(label).into()
+    fn delete_button(&self, label: &'static str, msg: Message) -> UiElement<'_> {
+        if self.cloud_delete_prompt.is_some() {
+            button(text(label).size(13))
+                .padding([8, 14])
+                .style(styles::danger)
+                .into()
         } else {
-            button(label).on_press(msg).into()
+            self.danger_button(label, msg)
         }
     }
 
-    /// 監控頁：本機 IP／卡鐘狀態／最近刷卡
-    fn monitor_view(&self) -> Element<'_, Message, Theme, iced::Renderer> {
-        let local_ips = self.local_ips.iter().fold(
-            column![].push(text("本機 IPv4：").size(16)),
-            |col, ip| col.push(text(ip.clone()).size(28)),
-        );
+    fn disabled_button(
+        &self,
+        label: &'static str,
+        style: fn(&Theme, button::Status) -> button::Style,
+    ) -> UiElement<'_> {
+        button(text(label).size(13))
+            .padding([8, 14])
+            .style(style)
+            .into()
+    }
 
-        let connected = {
+    /// 監控頁：KPI 指標列 + 左欄系統與通道 + 右欄即時紀錄。
+    fn monitor_view(&self) -> UiElement<'_> {
+        let connected = self.clock_online
+            || self
+                .active_devices
+                .lock()
+                .map(|m| !m.is_empty())
+                .unwrap_or(false);
+
+        let local_ips = if self.local_ips.is_empty() {
+            "（無）".to_string()
+        } else {
+            self.local_ips.join("、")
+        };
+
+        let connected_text = {
             let mut parts: Vec<String> = Vec::new();
             if self.clock_online && !self.clock_ip.is_empty() {
                 parts.push(format!("{}（RTC 輪詢）", self.clock_ip));
@@ -2232,41 +2310,132 @@ async fn read_via_worker(
             Some((false, d)) => format!("{label} 送達失敗：{d}"),
             None => format!("{label}：尚未送出任何事件"),
         };
+        let channel = |label: &'static str| -> (String, iced::Color) {
+            match self.delivery_status.get(label) {
+                Some((true, _)) => ("傳送正常".to_string(), theme::STATUS_OK),
+                Some((false, _)) => ("傳送失敗".to_string(), theme::STATUS_ERR),
+                None => ("尚未送出".to_string(), theme::TEXT_MUTED),
+            }
+        };
+        let (gcp_text, gcp_color) = channel("GCP");
+        let (hr_text, hr_color) = channel("人資");
+        let (clock_text, clock_color) = if connected {
+            ("已連線".to_string(), theme::STATUS_OK)
+        } else {
+            ("離線".to_string(), theme::STATUS_WARN)
+        };
+        let last_punch = self
+            .last_events
+            .first()
+            .map(|(time, ..)| time.clone())
+            .unwrap_or_else(|| "尚無".to_string());
+        let last_color = if self.last_events.is_empty() {
+            theme::TEXT_MUTED
+        } else {
+            theme::TEXT_PRIMARY
+        };
 
-        let status = column![
-            text(&self.status_line).size(14),
-            text(format!("卡鐘 RTC：{}", self.clock_rtc)).size(13),
-            text(format!("監聽：{}", self.listen_addr)).size(13),
-            text(format!("已連線卡鐘：{connected}")).size(13),
-            text(delivery_line("GCP")).size(13),
-            text(delivery_line("人資")).size(13),
-        ]
-        .spacing(4);
+        let kpi = |label: &'static str,
+                   value: String,
+                   value_size: u32,
+                   color: iced::Color|
+         -> UiElement<'static> {
+            container(
+                column![
+                    text(label).size(12).color(theme::TEXT_SECONDARY),
+                    text(value).size(value_size).color(color),
+                ]
+                .spacing(4),
+            )
+            .padding(14)
+            .width(Length::Fill)
+            .style(styles::card)
+            .into()
+        };
 
-        let events = column![
+        let kv = |label: &'static str, value: String, color: iced::Color| -> UiElement<'static> {
             row![
-                text("最近刷卡").size(18),
-                text("").width(Length::Fill),
-                button("重新整理姓名").on_press(Message::RefreshNames),
+                text(label)
+                    .size(13)
+                    .color(theme::TEXT_SECONDARY)
+                    .width(Length::Fixed(110.0)),
+                text(value)
+                    .size(13)
+                    .color(color)
+                    .width(Length::Fill),
             ]
+            .spacing(8)
             .align_y(Alignment::Center)
-            .spacing(8),
-            text("（可用滑鼠選取後 Ctrl+C 複製卡號，再到「人員管理」貼上新增）").size(12),
-            text_editor(&self.recent_text)
-                .on_action(Message::RecentAction)
-                .size(13)
-                .padding(6)
+            .into()
+        };
+
+        let system_card = container(
+            column![
+                text("系統與通道").size(16),
+                kv("目前狀態", self.status_line.clone(), theme::TEXT_PRIMARY),
+                kv("本機 IPv4", local_ips, theme::TEXT_PRIMARY),
+                kv("卡鐘 RTC", self.clock_rtc.clone(), theme::TEXT_PRIMARY),
+                kv("監聽位址", self.listen_addr.clone(), theme::TEXT_PRIMARY),
+                kv("已連線卡鐘", connected_text, theme::TEXT_PRIMARY),
+                kv("GCP 通道", delivery_line("GCP"), gcp_color),
+                kv("人資通道", delivery_line("人資"), hr_color),
+            ]
+            .spacing(10),
+        )
+        .padding(16)
+        .width(Length::FillPortion(2))
+        .height(Length::Fill)
+        .style(styles::card);
+
+        let events_card = container(
+            column![
+                row![
+                    text("即時紀錄").size(16),
+                    text("").width(Length::Fill),
+                    button(text("重新整理姓名").size(13))
+                        .padding([6, 12])
+                        .style(styles::secondary)
+                        .on_press(Message::RefreshNames),
+                ]
+                .align_y(Alignment::Center)
+                .spacing(8),
+                text("最近刷卡（可用滑鼠選取後 Ctrl+C 複製卡號，再到「人員管理」貼上新增）")
+                    .size(12)
+                    .color(theme::TEXT_MUTED),
+                text_editor(&self.recent_text)
+                    .on_action(Message::RecentAction)
+                    .size(13)
+                    .padding(10)
+                    .height(Length::Fill)
+                    .style(styles::text_editor),
+            ]
+            .spacing(8)
+            .height(Length::Fill),
+        )
+        .padding(16)
+        .width(Length::FillPortion(3))
+        .height(Length::Fill)
+        .style(styles::card);
+
+        column![
+            row![
+                kpi("卡鐘連線", clock_text, 18, clock_color),
+                kpi("GCP 通道", gcp_text, 18, gcp_color),
+                kpi("人資通道", hr_text, 18, hr_color),
+                kpi("最後刷卡", last_punch, 15, last_color),
+            ]
+            .spacing(12),
+            row![system_card, events_card]
+                .spacing(12)
                 .height(Length::Fill),
         ]
-        .spacing(4);
-
-        column![local_ips, status, events]
-            .spacing(12)
-            .into()
+        .spacing(12)
+        .height(Length::Fill)
+        .into()
     }
 
-    /// 人員管理頁：單筆新增＋批次匯入＋寫入紀錄
-    fn people_view(&self) -> Element<'_, Message, Theme, iced::Renderer> {
+    /// 人員管理頁：上方表單／批次同步兩欄 + 下方全寬清單 + 寫入紀錄。
+    fn people_view(&self) -> UiElement<'_> {
         let title = match &self.editing {
             Some(u) => format!("編輯人員（位址 {}）", u.addr),
             None => "新增人員".to_string(),
@@ -2276,298 +2445,645 @@ async fn read_via_worker(
         } else {
             "留空＝自動找下一個空位"
         };
-        let form = column![
-            text(title).size(18),
-            row![
-                text("卡號    "),
-                text_input("64867:29942 或 16碼HEX", &self.edit_card)
-                    .on_input(Message::EditCard)
-                    .width(Length::Fixed(260.0)),
+
+        let form_card = container(
+            column![
+                text(title).size(16),
+                row![
+                    text("卡號")
+                        .size(13)
+                        .color(theme::TEXT_SECONDARY)
+                        .width(Length::Fixed(56.0)),
+                    text_input("64867:29942 或 16碼HEX", &self.edit_card)
+                        .on_input(Message::EditCard)
+                        .padding(10)
+                        .size(13)
+                        .style(styles::text_input)
+                        .width(Length::Fill),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+                row![
+                    text("姓名")
+                        .size(13)
+                        .color(theme::TEXT_SECONDARY)
+                        .width(Length::Fixed(56.0)),
+                    text_input("選填，寫入卡鐘姓名（Big5，至多 8 字）", &self.edit_name)
+                        .on_input(Message::EditName)
+                        .padding(10)
+                        .size(13)
+                        .style(styles::text_input)
+                        .width(Length::Fill),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+                row![
+                    text("位址")
+                        .size(13)
+                        .color(theme::TEXT_SECONDARY)
+                        .width(Length::Fixed(56.0)),
+                    text_input(addr_hint, &self.edit_addr)
+                        .on_input(Message::EditAddr)
+                        .padding(10)
+                        .size(13)
+                        .style(styles::text_input)
+                        .width(Length::Fill),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+                row![
+                    text("通行模式")
+                        .size(13)
+                        .color(theme::TEXT_SECONDARY)
+                        .width(Length::Fixed(56.0)),
+                    pick_list(MODE_OPTIONS, Some(self.access_mode.label()), |s| {
+                        Message::AccessModeSelected(s.to_string())
+                    })
+                    .padding(10)
+                    .text_size(13)
+                    .style(styles::pick_list)
+                    .menu_style(styles::menu)
+                    .width(Length::Fill),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+                row![
+                    self.primary_button("新增人員", Message::AddPerson),
+                    if self.editing.is_some() {
+                        self.primary_button("更新人員", Message::UpdatePerson)
+                    } else {
+                        self.disabled_button("更新人員", styles::primary)
+                    },
+                    if self.editing.is_some() {
+                        self.action_button("清除選取", Message::NewPerson)
+                    } else {
+                        self.disabled_button("清除選取", styles::secondary)
+                    },
+                    text("").width(Length::Fill),
+                    if self.editing.is_some() {
+                        self.delete_button(
+                            if self.delete_armed {
+                                "確認刪除"
+                            } else {
+                                "刪除人員"
+                            },
+                            Message::DeletePerson,
+                        )
+                    } else {
+                        self.disabled_button("刪除人員", styles::danger)
+                    },
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
             ]
-            .spacing(8),
+            .spacing(10),
+        )
+        .padding(16)
+        .width(Length::FillPortion(9))
+        .style(styles::card);
+
+        let batch_group = column![
+            text("檔案批次").size(13).color(theme::TEXT_SECONDARY),
             row![
-                text("姓名    "),
-                text_input("選填，寫入卡鐘姓名（Big5，至多 8 字）", &self.edit_name)
-                    .on_input(Message::EditName)
-                    .width(Length::Fixed(260.0)),
-            ]
-            .spacing(8),
-            row![
-                text("位址    "),
-                text_input(addr_hint, &self.edit_addr)
-                    .on_input(Message::EditAddr)
-                    .width(Length::Fixed(150.0)),
-            ]
-            .spacing(8),
-            row![
-                text("通行模式"),
-                pick_list(MODE_OPTIONS, Some(self.access_mode.label()), |s| {
-                    Message::AccessModeSelected(s.to_string())
-                })
-                .width(Length::Shrink),
-            ]
-            .spacing(8),
-            row![
-                self.action_button("新增人員", Message::AddPerson),
-                if self.editing.is_some() {
-                    self.action_button("更新人員", Message::UpdatePerson)
-                } else {
-                    button("更新人員").into()
-                },
-                if self.editing.is_some() {
-                    self.delete_button(
-                        if self.delete_armed {
-                            "確認刪除"
-                        } else {
-                            "刪除人員"
-                        },
-                        Message::DeletePerson,
-                    )
-                } else {
-                    button("刪除人員").into()
-                },
-                if self.editing.is_some() {
-                    self.action_button("清除選取", Message::NewPerson)
-                } else {
-                    button("清除選取").into()
-                },
-            ]
-            .spacing(8),
-            row![
-                self.action_button("匯入 CSV（批次新增）", Message::ImportCsv),
-                self.action_button("重新整理清單", Message::RefreshPeople),
+                self.action_button("匯入 CSV", Message::ImportCsv),
                 self.action_button("匯出 CSV", Message::ExportUsers),
-                self.action_button("收集診斷", Message::CollectDiag),
+                self.action_button("重新整理清單", Message::RefreshPeople),
             ]
             .spacing(8),
+            text("匯入格式：每行「卡號,姓名」（姓名可省略）；卡號為 site:card 或 16碼 HEX；支援 UTF-8 / Big5")
+                .size(12)
+                .color(theme::TEXT_MUTED),
+        ]
+        .spacing(6);
+
+        let sync_group = column![
+            text("整機同步").size(13).color(theme::TEXT_SECONDARY),
             row![
-                self.action_button("上傳卡鐘（卡鐘→雲端）", Message::CloudUpload),
-                self.action_button("下載雲端（寫入卡鐘）", Message::CloudDownload),
-                text("上傳一律以本機為準；下載只新增／更新，不刪卡鐘多出的人").size(12),
+                self.action_button("上傳卡鐘 → 雲端", Message::CloudUpload),
+                self.action_button_with("下載雲端 → 卡鐘", Message::CloudDownload, styles::danger),
             ]
             .spacing(8),
+            text("上傳一律以本機為準（覆蓋雲端）；下載只新增／更新，不刪卡鐘多出的人")
+                .size(12)
+                .color(theme::TEXT_MUTED),
+        ]
+        .spacing(6);
+
+        let face_group = column![
+            text("單人人臉").size(13).color(theme::TEXT_SECONDARY),
             row![
-                text("單人人臉 位址"),
+                text("位址").size(13).color(theme::TEXT_SECONDARY),
                 text_input("例：17", &self.edit_upload_addr)
                     .on_input(Message::EditUploadAddr)
+                    .padding(10)
+                    .size(13)
+                    .style(styles::text_input)
                     .width(Length::Fixed(90.0)),
                 self.action_button("只上傳此人（含人臉）", Message::UploadFaceOne),
-                text("只讀該位址＋人臉，以本機為準覆蓋雲端").size(12),
+                self.action_button("收集診斷", Message::CollectDiag),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+            text("只讀該位址＋人臉，以本機為準覆蓋雲端")
+                .size(12)
+                .color(theme::TEXT_MUTED),
+        ]
+        .spacing(6);
+
+        let sync_card = container(column![batch_group, sync_group, face_group].spacing(14))
+            .padding(16)
+            .width(Length::FillPortion(11))
+            .style(styles::card);
+
+        let header = container(
+            row![
+                text("#")
+                    .size(12)
+                    .color(theme::TEXT_SECONDARY)
+                    .width(Length::Fixed(48.0)),
+                text("姓名")
+                    .size(12)
+                    .color(theme::TEXT_SECONDARY)
+                    .width(Length::Fixed(140.0)),
+                text("卡號")
+                    .size(12)
+                    .color(theme::TEXT_SECONDARY)
+                    .width(Length::Fixed(190.0)),
+                text("通行模式")
+                    .size(12)
+                    .color(theme::TEXT_SECONDARY)
+                    .width(Length::Fixed(110.0)),
+                text("人臉狀態")
+                    .size(12)
+                    .color(theme::TEXT_SECONDARY)
+                    .width(Length::Fixed(96.0)),
+                text("操作")
+                    .size(12)
+                    .color(theme::TEXT_SECONDARY)
+                    .width(Length::Fill),
             ]
             .spacing(8),
-            text("批次匯入格式：每行 ─ 卡號,姓名（姓名可省略）；卡號為 `site:card` 或 16碼 HEX；檔案支援 UTF-8 / Big5")
-                .size(12),
-        ]
-        .spacing(8);
+        )
+        .padding([8, 10])
+        .width(Length::Fill)
+        .style(styles::table_header);
 
-        let list = self.known_users.iter().enumerate().fold(
+        let rows = self.known_users.iter().enumerate().fold(
             column![].spacing(2),
             |col, (i, (u, has_face))| {
                 col.push(
-                    row![
-                        text(format!("{:>4}", u.addr)).size(13),
-                        text(u.name.as_deref().unwrap_or("－"))
-                            .size(13)
-                            .width(Length::Fixed(110.0)),
-                        text(u.uid_hex.as_str()).size(13),
-                        text(u.mode.label()).size(12),
-                        text(if *has_face { "Face=true" } else { "Face=false" }).size(12),
-                        self.action_button("編輯", Message::LoadUser(i)),
-                        self.delete_button(
-                            if self.row_delete == Some(u.addr) {
-                                "確認刪除"
-                            } else {
-                                "刪除"
-                            },
-                            Message::DeleteRow(u.addr),
-                        ),
-                    ]
-                    .spacing(8),
+                    container(
+                        row![
+                            text(format!("{:>4}", u.addr))
+                                .size(13)
+                                .width(Length::Fixed(48.0)),
+                            text(u.name.as_deref().unwrap_or("－"))
+                                .size(13)
+                                .width(Length::Fixed(140.0)),
+                            text(u.uid_hex.as_str())
+                                .size(13)
+                                .width(Length::Fixed(190.0)),
+                            text(u.mode.label())
+                                .size(12)
+                                .color(theme::TEXT_SECONDARY)
+                                .width(Length::Fixed(110.0)),
+                            text(if *has_face { "Face=true" } else { "Face=false" })
+                                .size(12)
+                                .color(if *has_face {
+                                    theme::STATUS_OK
+                                } else {
+                                    theme::TEXT_MUTED
+                                })
+                                .width(Length::Fixed(96.0)),
+                            row![
+                                self.action_button("編輯", Message::LoadUser(i)),
+                                self.delete_button(
+                                    if self.row_delete == Some(u.addr) {
+                                        "確認刪除"
+                                    } else {
+                                        "刪除"
+                                    },
+                                    Message::DeleteRow(u.addr),
+                                ),
+                            ]
+                            .spacing(6)
+                            .width(Length::Fill),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([6, 10])
+                    .width(Length::Fill),
                 )
             },
         );
-        let list_area = scrollable(
+
+        let list_body: UiElement<'_> = if self.known_users.is_empty() {
+            container(
+                text("尚未載入，按「重新整理清單」")
+                    .size(13)
+                    .color(theme::TEXT_MUTED),
+            )
+            .padding(12)
+            .into()
+        } else {
+            rows.into()
+        };
+
+        let list_card = container(
             column![
                 row![
-                    text("已註冊人員").size(18),
+                    text("已註冊人員").size(16),
                     text(if self.known_users.is_empty() {
-                        "（尚未載入，按「重新整理清單」）"
+                        String::new()
                     } else {
-                        ""
+                        format!("共 {} 人", self.known_users.len())
                     })
-                    .size(12),
+                    .size(12)
+                    .color(theme::TEXT_MUTED),
                 ]
-                .spacing(8),
-                list,
+                .spacing(8)
+                .align_y(Alignment::Center),
+                scrollable(column![header, list_body].spacing(2)).height(Length::Fixed(230.0)),
             ]
-            .spacing(4),
+            .spacing(8),
         )
-        .height(Length::Fixed(220.0));
+        .padding(16)
+        .width(Length::Fill)
+        .style(styles::card);
 
         let log_rows = self
             .people_log
             .iter()
             .fold(column![].spacing(2), |col, line| {
-                col.push(text(line).size(13))
+                col.push(text(line).size(12).color(theme::TEXT_SECONDARY))
             });
-        let log_area = scrollable(
+        let log_card = container(
             column![
-                text("寫入紀錄").size(18),
-                if self.people_log.is_empty() {
-                    column![text("（尚無）").size(13)]
+                text("寫入紀錄").size(16),
+                scrollable(if self.people_log.is_empty() {
+                    column![text("（尚無）").size(13).color(theme::TEXT_MUTED)]
                 } else {
                     log_rows
-                },
+                })
+                .height(Length::Fixed(84.0)),
             ]
-            .spacing(4),
+            .spacing(8),
         )
-        .height(Length::Fill);
+        .padding(16)
+        .width(Length::Fill)
+        .style(styles::card);
 
-        let mut page = column![text(&self.status_line).size(13)];
+        let mut page = column![container(
+            row![
+                text("狀態").size(12).color(theme::TEXT_SECONDARY),
+                text(&self.status_line).size(13),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+        )
+        .padding([10, 14])
+        .width(Length::Fill)
+        .style(styles::banner)]
+        .spacing(12);
+
         if let Some((_, name)) = &self.cloud_delete_prompt {
-            let label = if name.is_empty() { "（無姓名）" } else { name.as_str() };
+            let label = if name.is_empty() {
+                "（無姓名）"
+            } else {
+                name.as_str()
+            };
             page = page.push(
-                row![
-                    text(format!(
-                        "已從卡鐘刪除「{label}」。要一併從雲端名冊刪除嗎？（其他教室卡鐘若還有此人，下次同步會再上傳回來）"
-                    ))
-                    .size(13),
-                    self.action_button("是，同步刪除雲端", Message::CloudDeleteConfirm),
-                    self.action_button("否，只刪本機", Message::CloudDeleteDismiss),
-                ]
-                .spacing(8),
+                container(
+                    row![
+                        text(format!(
+                            "已從卡鐘刪除「{label}」。要一併從雲端名冊刪除嗎？（其他教室卡鐘若還有此人，下次同步會再上傳回來）"
+                        ))
+                        .size(13)
+                        .width(Length::Fill),
+                        self.action_button("是，同步刪除雲端", Message::CloudDeleteConfirm),
+                        self.action_button("否，只刪本機", Message::CloudDeleteDismiss),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                )
+                .padding(12)
+                .width(Length::Fill)
+                .style(styles::warning_banner),
             );
         }
-        page.push(form)
-            .push(list_area)
-            .push(log_area)
-            .spacing(12)
+
+        page = page
+            .push(row![form_card, sync_card].spacing(12))
+            .push(list_card)
+            .push(log_card);
+
+        scrollable(page).height(Length::Fill).into()
+    }
+
+    fn settings_tab_button(&self, label: &'static str, tab: SettingsTab) -> UiElement<'_> {
+        let selected = self.settings_tab == tab;
+        button(text(label).size(13))
+            .padding([8, 14])
+            .style(styles::tab(selected))
+            .on_press(Message::SettingsTabSelected(tab))
             .into()
     }
 
-    /// 設定頁：卡鐘與兩套後台設定
-    fn settings_view(&self) -> Element<'_, Message, Theme, iced::Renderer> {
-        let settings = column![
-            text("卡鐘設定").size(18),
-            row![
-                text("卡鐘 IP      "),
-                text_input("192.168.1.127", &self.edit_punch_clock_ip)
-                    .on_input(Message::EditPunchClockIp)
-                    .width(Length::Fixed(150.0)),
-            ]
-            .spacing(8),
-            row![
-                text("指令埠        "),
-                text_input("1621", &self.edit_port)
-                    .on_input(Message::EditPort)
-                    .width(Length::Fixed(70.0)),
-                button("測試連線").on_press(Message::TestConnect),
-                button("卡鐘校時").on_press(Message::ClockSyncNow),
-            ]
-            .spacing(8),
-            match &self.test_status {
-                Some(s) => text(s).size(13),
-                None => text(""),
-            },
-            row![
-                text("教室名稱  "),
-                text_input("例：中和教室", &self.edit_classroom)
-                    .on_input(Message::EditClassroom)
-                    .width(Length::Fixed(200.0)),
-            ]
-            .spacing(8),
-            text("GCP 後台").size(18),
-            row![
-                text("Endpoint "),
-                text_input("https://.../api/punch-events", &self.edit_endpoint)
-                    .on_input(Message::EditEndpoint)
-                    .width(Length::Fill),
-            ]
-            .spacing(8),
-            row![
-                text("API Key   "),
-                text_input("X-Api-Key 的值", &self.edit_api_key).on_input(Message::EditApiKey),
-            ]
-            .spacing(8),
-            text("人資系統").size(18),
-            row![
-                text("Endpoint "),
-                text_input("http://.../api/v1/punch-events", &self.edit_hr_endpoint)
-                    .on_input(Message::EditHrEndpoint)
-                    .width(Length::Fill),
-            ]
-            .spacing(8),
-            row![
-                text("API Key   "),
-                text_input("X-Api-Key 的值", &self.edit_hr_api_key)
-                    .on_input(Message::EditHrApiKey),
-            ]
-            .spacing(8),
-            text("卡鐘雲端服務（人員／人臉上傳與下載）").size(18),
-            row![
-                text("Endpoint "),
-                text_input("https://api.hsedu.com.tw/clock", &self.edit_cloud_endpoint)
-                    .on_input(Message::EditCloudEndpoint)
-                    .width(Length::Fill),
-            ]
-            .spacing(8),
-            row![
-                text("API Key   "),
-                text_input("X-Api-Key 的值", &self.edit_cloud_api_key)
-                    .on_input(Message::EditCloudApiKey),
-            ]
-            .spacing(8),
-            row![
-                text("Agent ID  "),
-                text_input("例：nangong-01", &self.edit_cloud_agent_id)
-                    .on_input(Message::EditCloudAgentId)
-                    .width(Length::Fixed(200.0)),
-            ]
-            .spacing(8),
-            row![
-                checkbox(self.auto_upload).on_toggle(Message::ToggleAutoUpload),
-                text("定期上傳（卡鐘→雲端）每日"),
-                text_input("00", &self.edit_auto_upload_hour)
-                    .on_input(Message::EditAutoUploadHour)
-                    .width(Length::Fixed(44.0)),
-                text("時"),
-                text_input("00", &self.edit_auto_upload_min)
-                    .on_input(Message::EditAutoUploadMin)
-                    .width(Length::Fixed(44.0)),
-                text("分（錯過不補跑；預設不啟用）"),
-            ]
-            .spacing(8),
-            row![
-                checkbox(self.auto_download).on_toggle(Message::ToggleAutoDownload),
-                text("定期下載（雲端→卡鐘）每日"),
-                text_input("23", &self.edit_auto_download_hour)
-                    .on_input(Message::EditAutoDownloadHour)
-                    .width(Length::Fixed(44.0)),
-                text("時"),
-                text_input("00", &self.edit_auto_download_min)
-                    .on_input(Message::EditAutoDownloadMin)
-                    .width(Length::Fixed(44.0)),
-                text("分（錯過不補跑；預設不啟用）"),
-            ]
-            .spacing(8),
-            row![
-                checkbox(self.autostart).on_toggle(Message::ToggleAutostart),
-                text("開機自動啟動（登入 Windows 後自動開啟本程式；勾選後立即生效）"),
-            ]
-            .spacing(8),
-            button("儲存設定（寫入 config.json）").on_press(Message::Save),
+    /// 設定頁：三個子分頁 + 固定底部儲存列。
+    fn settings_view(&self) -> UiElement<'_> {
+        let body: UiElement<'_> = match self.settings_tab {
+            SettingsTab::Clock => {
+                let clock_card = card_box(column![
+                    text("連線與卡鐘").size(16),
+                    row![
+                        field(
+                            "卡鐘 IP",
+                            text_input("192.168.1.127", &self.edit_punch_clock_ip)
+                                .on_input(Message::EditPunchClockIp)
+                                .padding(10)
+                                .size(13)
+                                .style(styles::text_input)
+                                .width(Length::Fill)
+                                .into(),
+                            Length::FillPortion(1),
+                        ),
+                        field(
+                            "指令埠",
+                            text_input("1621", &self.edit_port)
+                                .on_input(Message::EditPort)
+                                .padding(10)
+                                .size(13)
+                                .style(styles::text_input)
+                                .width(Length::Fill)
+                                .into(),
+                            Length::FillPortion(1),
+                        ),
+                    ]
+                    .spacing(12),
+                    row![
+                        field(
+                            "教室名稱",
+                            text_input("例：中和教室", &self.edit_classroom)
+                                .on_input(Message::EditClassroom)
+                                .padding(10)
+                                .size(13)
+                                .style(styles::text_input)
+                                .width(Length::Fill)
+                                .into(),
+                            Length::FillPortion(1),
+                        ),
+                        field(
+                            "卡鐘操作",
+                            row![
+                                button(text("測試連線").size(13))
+                                    .padding([8, 14])
+                                    .style(styles::secondary)
+                                    .on_press(Message::TestConnect),
+                                button(text("卡鐘校時").size(13))
+                                    .padding([8, 14])
+                                    .style(styles::secondary)
+                                    .on_press(Message::ClockSyncNow),
+                            ]
+                            .spacing(8)
+                            .into(),
+                            Length::FillPortion(1),
+                        ),
+                    ]
+                    .spacing(12),
+                    match &self.test_status {
+                        Some(s) => text(s).size(13).color(theme::TEXT_PRIMARY),
+                        None => text("連線測試結果會顯示在這裡")
+                            .size(12)
+                            .color(theme::TEXT_MUTED),
+                    },
+                    text("在「人員管理」新增的人員是直接寫入卡鐘（84H 新增 + 2EH 姓名）。")
+                        .size(12)
+                        .color(theme::TEXT_MUTED),
+                ]
+                .spacing(12));
+                column![clock_card].spacing(12).into()
+            }
+            SettingsTab::Cloud => {
+                let gcp_card = card_box(
+                    column![
+                        text("GCP 後台").size(16),
+                        field(
+                            "Endpoint",
+                            text_input("https://.../api/punch-events", &self.edit_endpoint)
+                                .on_input(Message::EditEndpoint)
+                                .padding(10)
+                                .size(13)
+                                .style(styles::text_input)
+                                .width(Length::Fill)
+                                .into(),
+                            Length::Fill,
+                        ),
+                        field(
+                            "API Key",
+                            text_input("X-Api-Key 的值", &self.edit_api_key)
+                                .on_input(Message::EditApiKey)
+                                .padding(10)
+                                .size(13)
+                                .style(styles::text_input)
+                                .width(Length::Fill)
+                                .into(),
+                            Length::Fill,
+                        ),
+                    ]
+                    .spacing(10),
+                );
+                let hr_card = card_box(
+                    column![
+                        text("人資系統").size(16),
+                        field(
+                            "Endpoint",
+                            text_input("http://.../api/v1/punch-events", &self.edit_hr_endpoint)
+                                .on_input(Message::EditHrEndpoint)
+                                .padding(10)
+                                .size(13)
+                                .style(styles::text_input)
+                                .width(Length::Fill)
+                                .into(),
+                            Length::Fill,
+                        ),
+                        field(
+                            "API Key",
+                            text_input("X-Api-Key 的值", &self.edit_hr_api_key)
+                                .on_input(Message::EditHrApiKey)
+                                .padding(10)
+                                .size(13)
+                                .style(styles::text_input)
+                                .width(Length::Fill)
+                                .into(),
+                            Length::Fill,
+                        ),
+                    ]
+                    .spacing(10),
+                );
+                let cloud_card = card_box(
+                    column![
+                        text("卡鐘雲端服務（人員／人臉上傳與下載）").size(16),
+                        field(
+                            "Endpoint",
+                            text_input("https://api.hsedu.com.tw/clock", &self.edit_cloud_endpoint)
+                                .on_input(Message::EditCloudEndpoint)
+                                .padding(10)
+                                .size(13)
+                                .style(styles::text_input)
+                                .width(Length::Fill)
+                                .into(),
+                            Length::Fill,
+                        ),
+                        field(
+                            "API Key",
+                            text_input("X-Api-Key 的值", &self.edit_cloud_api_key)
+                                .on_input(Message::EditCloudApiKey)
+                                .padding(10)
+                                .size(13)
+                                .style(styles::text_input)
+                                .width(Length::Fill)
+                                .into(),
+                            Length::Fill,
+                        ),
+                        field(
+                            "Agent ID",
+                            text_input("例：nangong-01", &self.edit_cloud_agent_id)
+                                .on_input(Message::EditCloudAgentId)
+                                .padding(10)
+                                .size(13)
+                                .style(styles::text_input)
+                                .width(Length::Fill)
+                                .into(),
+                            Length::Fixed(280.0),
+                        ),
+                    ]
+                    .spacing(10),
+                );
+                column![gcp_card, hr_card, cloud_card].spacing(12).into()
+            }
+            SettingsTab::Schedule => {
+                let schedule_card = card_box(
+                    column![
+                        text("排程與開機").size(16),
+                        row![
+                            checkbox(self.auto_upload)
+                                .on_toggle(Message::ToggleAutoUpload)
+                                .style(styles::checkbox)
+                                .size(18),
+                            text("定期上傳（卡鐘→雲端）每日").size(13),
+                            text_input("00", &self.edit_auto_upload_hour)
+                                .on_input(Message::EditAutoUploadHour)
+                                .padding(8)
+                                .size(13)
+                                .style(styles::text_input)
+                                .width(Length::Fixed(48.0)),
+                            text("時").size(13),
+                            text_input("00", &self.edit_auto_upload_min)
+                                .on_input(Message::EditAutoUploadMin)
+                                .padding(8)
+                                .size(13)
+                                .style(styles::text_input)
+                                .width(Length::Fixed(48.0)),
+                            text("分").size(13),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                        text("錯過不補跑；預設不啟用。")
+                            .size(12)
+                            .color(theme::TEXT_MUTED),
+                        row![
+                            checkbox(self.auto_download)
+                                .on_toggle(Message::ToggleAutoDownload)
+                                .style(styles::checkbox)
+                                .size(18),
+                            text("定期下載（雲端→卡鐘）每日").size(13),
+                            text_input("23", &self.edit_auto_download_hour)
+                                .on_input(Message::EditAutoDownloadHour)
+                                .padding(8)
+                                .size(13)
+                                .style(styles::text_input)
+                                .width(Length::Fixed(48.0)),
+                            text("時").size(13),
+                            text_input("00", &self.edit_auto_download_min)
+                                .on_input(Message::EditAutoDownloadMin)
+                                .padding(8)
+                                .size(13)
+                                .style(styles::text_input)
+                                .width(Length::Fixed(48.0)),
+                            text("分").size(13),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                        text("錯過不補跑；預設不啟用。")
+                            .size(12)
+                            .color(theme::TEXT_MUTED),
+                        row![
+                            checkbox(self.autostart)
+                                .on_toggle(Message::ToggleAutostart)
+                                .style(styles::checkbox)
+                                .size(18),
+                            text("開機自動啟動（登入 Windows 後自動開啟本程式；勾選後立即生效）")
+                                .size(13),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                    ]
+                    .spacing(12),
+                );
+                column![schedule_card].spacing(12).into()
+            }
+        };
+
+        let sub_tab_bar = row![
+            self.settings_tab_button("連線與卡鐘", SettingsTab::Clock),
+            self.settings_tab_button("雲端與人資端點", SettingsTab::Cloud),
+            self.settings_tab_button("排程與開機", SettingsTab::Schedule),
         ]
-        .spacing(8);
+        .spacing(6);
+
+        let save_bar = container(
+            row![
+                text(&self.status_line)
+                    .size(13)
+                    .color(theme::TEXT_SECONDARY)
+                    .width(Length::Fill),
+                button(text("儲存設定（寫入 config.json）").size(13))
+                    .padding([8, 16])
+                    .style(styles::primary)
+                    .on_press(Message::Save),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center),
+        )
+        .padding([12, 16])
+        .width(Length::Fill)
+        .style(styles::footer_bar);
 
         column![
-            text(&self.status_line).size(14),
-            scrollable(settings).height(Length::Fill),
-            text("在「人員管理」新增的人員是直接寫入卡鐘（84H 新增 + 2EH 姓名）。")
-                .size(12),
+            sub_tab_bar,
+            scrollable(body).height(Length::Fill),
+            save_bar,
         ]
         .spacing(12)
+        .height(Length::Fill)
         .into()
     }
+}
+
+fn field<'a>(label: &'static str, control: UiElement<'a>, width: Length) -> UiElement<'a> {
+    column![text(label).size(12).color(theme::TEXT_SECONDARY), control]
+        .spacing(6)
+        .width(width)
+        .into()
+}
+
+fn card_box<'a>(content: impl Into<UiElement<'a>>) -> UiElement<'a> {
+    container(content)
+        .padding(18)
+        .width(Length::Fill)
+        .style(styles::card)
+        .into()
 }
 
 // ---------------------------------------------------------------------------

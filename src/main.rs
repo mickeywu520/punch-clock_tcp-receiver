@@ -11,6 +11,8 @@ mod parser;
 mod progress;
 mod punch_writer;
 mod server;
+mod styles;
+mod theme;
 mod tray;
 mod ua;
 mod ui;
