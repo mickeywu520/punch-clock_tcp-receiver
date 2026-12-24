@@ -494,6 +494,14 @@ target\release\face_copy.exe roundtrip --src-host 127.0.0.1 --src-port 1621 --sr
   - 驗證：`cargo test` 67 passed、2 passed；使用者實機操作 UI 滿意。
   - 尚未納入（Phase 2）：KPI 真實計數（今日轉抛數／錯誤重試）、寫入紀錄可折疊＋開啟診斷資料夾、API Key 遮罩切換、未儲存變更 dirty badge。
 
+### 16) 新增人員找空位跳號修正（2026-12-25）
+
+- 現象：新增人員（位址留空）時位址跳號（如 594、596、598…，中間空洞未用），像是直接接在最後一筆後面。
+- 原因：`find_free_addr` 解析 87H 回覆時未去掉首位 `Source ID`，24-byte 記錄整批錯位 1 byte，`is_empty_record` 判斷不到空槽；且 `r.data.len() % 24` 恆為 1 使 `batch` 被降為 1、`chunks(24)` 多算 1 個殘塊，位址每次 +2 前進。
+- 修正（`src/punch_writer.rs`）：新增 `reply_records` 先去掉 Source ID 再以 `chunks_exact(24)` 切完整記錄；`truncated` 改以去頭後長度判斷，`got < requested` 用原始 batch 比較；`find_free_addr` 起始位址 `max(1)` 確保跳過位址 0。單筆新增、CSV 匯入、雲端下載新增共用此流程：一律從位址 1 往下找最小空位，前面全滿才往後接。
+- 測試：新增 `reply_records_skips_source_byte_and_detects_empty_slot`；`cargo test --offline` 68 passed、2 passed；使用者實機新增測試通過。
+- 版本號維持 v0.1.12（依指示先不進版）。
+
 ---
 
 ## 7. GCP JSON Protocol（完整契約；唯一權威）

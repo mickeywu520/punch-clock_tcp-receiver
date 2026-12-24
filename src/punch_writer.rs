@@ -584,15 +584,22 @@ const READ_BATCH: u8 = 10;
 /// （中和回 593、實際 589），所以連續 200 個位址都是空的也視為結束。
 const MAX_EMPTY_BATCHES: u32 = 20;
 
-/// 87H 從 `start` 找下一個空位（每次讀一至多筆，掃到 `start+MAX_AUTO_SCAN`）。
+/// 87H 回覆＝`Source ID(1)` ＋ N×24 bytes；去掉 Source ID 後切出完整記錄，
+/// 並回傳是否有截斷尾（不足 24 bytes）。
+fn reply_records(reply: &[u8]) -> (Vec<&[u8]>, bool) {
+    let body = reply.get(1..).unwrap_or(&[]);
+    (body.chunks_exact(24).collect(), body.len() % 24 != 0)
+}
+
+/// 87H 從 `start` 找下一個空位（跳過位址 0；每次讀一至多筆，掃到 `start+MAX_AUTO_SCAN`）。
 async fn find_free_addr(
     conn: &mut Conn,
     did: u8,
     start: u16,
 ) -> Result<u16, String> {
-    let mut addr = start;
+    let mut addr = start.max(1);
     let mut batch: u16 = READ_BATCH as u16;
-    let end = start.saturating_add(MAX_AUTO_SCAN);
+    let end = addr.saturating_add(MAX_AUTO_SCAN);
     while addr < end {
         crate::progress::set(format!("尋找空位：位址 {addr}"));
         let mut data = Vec::with_capacity(3);
@@ -604,33 +611,26 @@ async fn find_free_addr(
         debug!(addr, cmd = %format!("0x{:02X}", r.cmd), bytes = r.data.len(), "write: 87H 回覆");
         match r.cmd {
             CMD_DATA => {
-                if r.data.is_empty() {
+                let requested = batch;
+                let (recs, truncated) = reply_records(&r.data);
+                if recs.is_empty() && !truncated {
                     debug!(addr, "write: 87H 回覆無資料 → 此位址為空");
-                    // 沒有回傳紀錄：此位址起即為空
                     return Ok(addr);
                 }
-                let truncated = r.data.len() % 24 != 0;
-                let recs: Vec<&[u8]> = r.data.chunks(24).collect();
-                if truncated {
-                    // 實機於 nums 過大時回應會被截斷 → 改逐筆讀取，避免取到錯誤空位或引發斷線
-                    batch = 1;
-                }
-                let free: Vec<u16> = recs
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, rec)| is_empty_record(rec))
-                    .map(|(i, _)| addr + i as u16)
-                    .collect();
-                if let Some(&f) = free.first() {
+                if let Some(i) = recs.iter().position(|rec| is_empty_record(rec)) {
+                    let f = addr + i as u16;
                     info!(f, "write: 87H 找到空位");
                     return Ok(f);
                 }
                 let got = recs.len() as u16;
-                if got < batch {
+                if truncated {
+                    // 實機於 nums 過大時回應會被截斷 → 改逐筆讀取，避免取到錯誤空位或引發斷線
+                    batch = 1;
+                } else if got < requested {
                     // 回傳筆數少於要求 → 該段剩餘即為空，直接用下一格
                     return Ok(addr + got);
                 }
-                addr = addr.saturating_add(got);
+                addr = addr.saturating_add(got.max(1));
             }
             ECHO_NACK => return Ok(addr),
             _ => {
@@ -1699,6 +1699,34 @@ mod tests {
             0x4F, 0x0C, 0x1F, 0x00, 0x00, 0x00, 0x00, 0x00, //
         ];
         assert!(!is_empty_record(&card));
+    }
+
+    #[test]
+    fn reply_records_skips_source_byte_and_detects_empty_slot() {
+        let slot = [
+            0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, //
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0xFF, 0xFF, //
+            0x4F, 0x0C, 0x1F, 0x00, 0x00, 0x00, 0x00, 0x00, //
+        ];
+        let card = [
+            0x00, 0x00, 0x00, 0x00, 0xFD, 0x63, 0x74, 0xF6, //
+            0x00, 0x00, 0x00, 0x00, 0x40, 0x00, 0xFF, 0xFF, //
+            0x4F, 0x0C, 0x1F, 0x00, 0x00, 0x00, 0x00, 0x00, //
+        ];
+        let mut reply = vec![0x01]; // Source ID
+        reply.extend_from_slice(&card);
+        reply.extend_from_slice(&slot);
+        let (recs, truncated) = reply_records(&reply);
+        assert!(!truncated);
+        assert_eq!(recs.len(), 2);
+        assert!(!is_empty_record(recs[0]));
+        assert!(is_empty_record(recs[1]));
+
+        let mut cut = reply.clone();
+        cut.push(0xAA);
+        let (recs, truncated) = reply_records(&cut);
+        assert!(truncated);
+        assert_eq!(recs.len(), 2);
     }
 
     #[test]
