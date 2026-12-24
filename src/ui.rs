@@ -264,6 +264,11 @@ pub enum Message {
     PeopleLoaded(Result<Vec<(punch_writer::ReadUser, bool)>, String>),
     /// 從清單載入第 N 筆到表單。
     LoadUser(usize),
+    /// 依位址載入單一人員（含人臉狀態）到表單。
+    LoadByAddr,
+    LoadByAddrDone(
+        Result<(u16, Option<(punch_writer::ReadUser, bool)>), String>,
+    ),
     /// 清除選取，回到新增模式。
     NewPerson,
     ImportCsv,
@@ -1438,6 +1443,67 @@ impl App {
                 }
                 Task::none()
             }
+            Message::LoadByAddr => {
+                let ip = self.edit_punch_clock_ip.trim().to_string();
+                if ip.is_empty() {
+                    self.status_line = "錯誤：請先在「設定」填寫卡鐘 IP".to_string();
+                    return Task::none();
+                }
+                let addr = match parse_upload_addr(&self.edit_addr) {
+                    Ok(a) => a,
+                    Err(msg) => {
+                        self.status_line = msg;
+                        return Task::none();
+                    }
+                };
+                let port = self.edit_port.trim().parse().unwrap_or(1621);
+                self.people_busy = true;
+                self.status_line = format!("正在讀取位址 {addr} 人員與人臉 …");
+                let sync_tx = self.clock_sync_tx.clone();
+                Task::perform(
+                    async move {
+                        let users = Self::read_people_with_faces_via_worker(
+                            &sync_tx, &ip, port, addr, addr,
+                        )
+                        .await?;
+                        Ok((addr, users.into_iter().next()))
+                    },
+                    Message::LoadByAddrDone,
+                )
+            }
+            Message::LoadByAddrDone(res) => {
+                self.people_busy = false;
+                match res {
+                    Ok((addr, Some((u, has_face)))) => {
+                        if let Some(slot) =
+                            self.known_users.iter_mut().find(|(x, _)| x.addr == addr)
+                        {
+                            *slot = (u.clone(), has_face);
+                        } else {
+                            self.known_users.push((u.clone(), has_face));
+                            self.known_users.sort_by_key(|(x, _)| x.addr);
+                        }
+                        self.edit_card = u.uid_hex.clone();
+                        self.edit_name = u.name.clone().unwrap_or_default();
+                        self.edit_addr = u.addr.to_string();
+                        self.access_mode = u.mode;
+                        self.status_line = format!("已載入位址 {}，修改後按「更新」", u.addr);
+                        self.editing = Some(u);
+                        self.delete_armed = false;
+                        self.row_delete = None;
+                        self.pending_confirm = None;
+                    }
+                    Ok((addr, None)) => {
+                        self.status_line = format!("位址 {addr} 沒有人員");
+                        self.push_people_log(format!("✗ 位址 {addr} 沒有人員"));
+                    }
+                    Err(msg) => {
+                        self.status_line = format!("讀取位址失敗：{msg}");
+                        self.push_people_log(format!("✗ 讀取位址失敗：{msg}"));
+                    }
+                }
+                Task::none()
+            }
             Message::NewPerson => {
                 self.editing = None;
                 self.delete_armed = false;
@@ -2488,6 +2554,7 @@ async fn read_via_worker(
                         .size(13)
                         .style(styles::text_input)
                         .width(Length::Fill),
+                    self.action_button("依位址載入", Message::LoadByAddr),
                 ]
                 .spacing(8)
                 .align_y(Alignment::Center),
@@ -3155,12 +3222,12 @@ fn valid_hhmm(s: &str) -> bool {
         && s[3..].parse::<u32>().is_ok_and(|m| m <= 59)
 }
 
-/// 單人上傳位址欄：只接受 1~16383 的數字。
+/// 位址欄（單人上傳／依位址載入）：只接受 1~16383 的數字。
 fn parse_upload_addr(s: &str) -> Result<u16, String> {
     match s.trim().parse::<u16>() {
         Ok(a) if (1..=0x3FFF).contains(&a) => Ok(a),
         Ok(a) => Err(format!("錯誤：人員位址需為 1~16383，收到 {a}")),
-        Err(_) => Err("錯誤：請填寫要上傳的人員位址（1~16383 的數字）".to_string()),
+        Err(_) => Err("錯誤：請填寫人員位址（1~16383 的數字）".to_string()),
     }
 }
 

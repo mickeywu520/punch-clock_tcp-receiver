@@ -502,6 +502,14 @@ target\release\face_copy.exe roundtrip --src-host 127.0.0.1 --src-port 1621 --sr
 - 測試：新增 `reply_records_skips_source_byte_and_detects_empty_slot`；`cargo test --offline` 68 passed、2 passed；使用者實機新增測試通過。
 - 版本號維持 v0.1.12（依指示先不進版）。
 
+### 17) 依位址載入單一人員與版本 v0.1.13（2026-12-25）
+
+- 需求：更新或刪除人員原本要先按「重新整理清單」等全機掃描（含人臉約 10～15 分鐘）；改為可只讀單一位址。
+- 人員管理頁位址欄旁新增「依位址載入」按鈕（`Message::LoadByAddr`）：位址需為 1～16383，呼叫 `ReadPeopleWithFaces` 只讀該位址（87H＋2EH＋該位址人臉探測約 1～2 秒），完成後帶入表單並進入編輯狀態，即可按「更新人員」「刪除人員」；刪除仍會詢問是否同步刪除雲端名冊。
+- 讀到的人員若已在「已註冊人員」清單中則替換該列；不在清單中則加入並依位址排序（`Message::LoadByAddrDone`）。位址沒有人員或讀取失敗時顯示訊息、不更動表單。
+- 未新增「輸入位址直接刪除」按鈕（依討論）；卡鐘操作後約 5 秒「輪詢中斷」重連為 worker 釋放單一連線的既有行為、不缺刷卡資料，依使用者決定不修改。
+- 版本：`Cargo.toml`／`Cargo.lock` 進版至 **v0.1.13**（內含 §16 找空位修正）；`cargo test --offline` 68 passed、2 passed；使用者實機測試通過。
+
 ---
 
 ## 7. GCP JSON Protocol（完整契約；唯一權威）
